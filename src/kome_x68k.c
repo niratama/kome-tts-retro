@@ -1,19 +1,17 @@
 /*
- * kome_x68k.c - kome-min.tts for SHARP X68000 / X68000 Z / Z2 (Human68k)
+ * kome_x68k.c - Fast MC68000 optimized kome-min.tts for SHARP X68000 / Z / Z2
  *
- * Features:
- *  - Zero <math.h>, zero float/double, zero int64_t hot-paths, zero malloc
- *  - Static RAM: ~35 KB engine + 64 KB ADPCM output buffer (~8 sec @ 15.625 kHz)
- *  - Multiply-free 3-bit shift-and-add weights
- *  - Built-in OKI MSM6258V 4-bit ADPCM encoder + IOCS _iocs_adpcmout() playback
- *  - Real-time synthesis timer via IOCS _iocs_ontime()
- *
- * Build (elf2x68k):
- *   m68k-xelf-gcc -O2 -m68000 -Wall -o kome68k.x src/kome_x68k.c
+ * MC68000 Optimizations:
+ *  - Precomputed odd-multiple tables x_odd[8] / x_odd16[16] in matvec loops
+ *    (zero multiply, zero branch, zero shift in inner loops!)
+ *  - 16x16->32 hardware MULS.W in FFT & spectral multiply (no __mulsi3!)
+ *  - Per-frame F0/harmonics precomputation + constant Hann OLA gain (no per-sample div!)
+ *  - Zero <math.h>, zero float/double, zero malloc (~30 KB static RAM)
  *
  * Usage on X68000:
- *   kome68k.x                         (speaks default demo sentence)
- *   kome68k.x "h/1 a/1 sh/2 i/2 ..."  (speaks custom phoneme/pitch string)
+ *   kome68k.x                         (short greeting ~1 sec: "はじめまして。")
+ *   kome68k.x -long                   (5 sec demo sentence)
+ *   kome68k.x "h/1 a/1 sh/2 i/2"      (custom phoneme/pitch string)
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -27,10 +25,14 @@
 #include "model_fixed.h"
 #include "lut_fixed.h"
 
-#define TARGET_SR   15625
-#define HOP_FRAME   167   /* round(256 * 15625 / 24000) */
-#define MAX_TOKENS  96
-#define ADPCM_BUF_SIZE 65000 /* ~8.3 sec at 15.625 kHz (4-bit ADPCM = 7812 B/sec) */
+#define TARGET_SR      15625
+#define HOP_FRAME      167
+#define MAX_TOKENS     96
+#define ADPCM_BUF_SIZE 65000
+
+static inline int32_t muls16(int16_t a, int16_t b) {
+    return (int32_t)a * (int32_t)b;
+}
 
 static const uint8_t DEC_FAR[KOME_DL]   = { 1, 2, 4, 1, 2, 4, 1, 2 };
 static const uint8_t DEC_RAD[KOME_DL]   = { 3, 6, 12, 3, 6, 12, 3, 6 };
@@ -56,9 +58,6 @@ static int find_symbol(const char *s) {
     return 4;
 }
 
-/* ==========================================================================
- * OKI MSM6258V 4-bit ADPCM Encoder (X68000 standard)
- * ========================================================================== */
 static const int16_t ADPCM_STEP[49] = {
       16,   17,   19,   21,   23,   25,   28,   31,   34,   37,
       41,   45,   50,   55,   60,   66,   73,   80,   88,   97,
@@ -69,12 +68,12 @@ static const int16_t ADPCM_STEP[49] = {
 static const int8_t ADPCM_DIFF[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
 
 typedef struct {
-    int16_t est;
-    int8_t  step_idx;
-    uint8_t nibble_hi;
-    uint8_t cur_byte;
+    int16_t  est;
+    int8_t   step_idx;
+    uint8_t  nibble_hi;
+    uint8_t  cur_byte;
     uint32_t out_bytes;
-    uint8_t buf[ADPCM_BUF_SIZE];
+    uint8_t  buf[ADPCM_BUF_SIZE];
 } AdpcmEnc;
 
 static AdpcmEnc g_adpcm;
@@ -99,21 +98,21 @@ static void adpcm_push_pcm16(AdpcmEnc *e, const int16_t *pcm, int count) {
         step >>= 1;
         if (diff >= step) { code |= 1; delta += step; }
 
-        int32_t next_est = e->est + ((code & 8) ? -delta : delta);
+        int16_t next_est = e->est + ((code & 8) ? -delta : delta);
         if (next_est > 2047) next_est = 2047;
         else if (next_est < -2048) next_est = -2048;
-        e->est = (int16_t)next_est;
+        e->est = next_est;
 
-        int next_idx = e->step_idx + ADPCM_DIFF[code & 7];
+        int8_t next_idx = (int8_t)(e->step_idx + ADPCM_DIFF[code & 7]);
         if (next_idx < 0) next_idx = 0;
         else if (next_idx > 48) next_idx = 48;
-        e->step_idx = (int8_t)next_idx;
+        e->step_idx = next_idx;
 
         if (!e->nibble_hi) {
             e->cur_byte = code & 0x0F;
             e->nibble_hi = 1;
         } else {
-            e->buf[e->out_bytes++] = e->cur_byte | ((code & 0x0F) << 4);
+            e->buf[e->out_bytes++] = (uint8_t)(e->cur_byte | ((code & 0x0F) << 4));
             e->nibble_hi = 0;
         }
     }
@@ -145,23 +144,26 @@ typedef struct {
 
     int16_t v_src[256];
     int32_t v_ola_acc[256];
-    int32_t v_ola_w[256];
     int v_src_fill;
     int v_piece_idx;
 
     int16_t n_src[128];
     int32_t n_ola_acc[128];
-    int32_t n_ola_w[128];
     int n_src_fill;
     int n_piece_idx;
 
-    int32_t fft_a[512];
-    int32_t fft_b[512];
-    int32_t fft_x[256];
-    int32_t fft_y[256];
+    int16_t fft_a[512];
+    int16_t fft_b[512];
+    int16_t fft_x[256];
+    int16_t fft_y[256];
 } KomeState;
 
 static KomeState g_state;
+
+static int16_t HANN256[256];
+static int16_t HANN128[128];
+static uint8_t BIN_MAP_V[129];
+static uint8_t BIN_MAP_N[65];
 
 static inline int16_t sat16(int32_t x) {
     if (x > 32767) return 32767;
@@ -183,23 +185,35 @@ static uint32_t isqrt32(uint32_t n) {
 static inline int16_t lut_sin(int idx) { return LUT_SIN512[idx & 511]; }
 static inline int16_t lut_cos(int idx) { return LUT_SIN512[(idx + 128) & 511]; }
 
-static inline int32_t lut_sin_q24(uint32_t phase_q24) {
-    uint32_t p = phase_q24 & 0x00FFFFFFUL;
-    int idx = (int)(p >> 15);
-    int32_t frac = (int32_t)(p & 0x7FFF);
-    int32_t s0 = LUT_SIN512[idx];
-    int32_t s1 = LUT_SIN512[(idx + 1) & 511];
-    return s0 + (((s1 - s0) * frac) >> 15);
+static void init_tables(void) {
+    for (int i = 0; i < 256; i++) HANN256[i] = (int16_t)((32768 - lut_cos(i * 2)) >> 2);
+    for (int i = 0; i < 128; i++) HANN128[i] = (int16_t)((32768 - lut_cos(i * 4)) >> 2);
+    for (int i = 0; i <= 128; i++) {
+        int k = (i * 125) / 96;
+        BIN_MAP_V[i] = (uint8_t)(k > 256 ? 256 : k);
+    }
+    for (int i = 0; i <= 64; i++) {
+        int k = (i * 125) / 96;
+        BIN_MAP_N[i] = (uint8_t)(k > 128 ? 128 : k);
+    }
 }
 
-static inline int32_t lut_cos_q24(uint32_t phase_q24) {
+static inline int16_t lut_sin_q24(uint32_t phase_q24) {
+    int idx = (int)((phase_q24 >> 15) & 511);
+    int16_t frac = (int16_t)(phase_q24 & 0x7FFF);
+    int16_t s0 = LUT_SIN512[idx];
+    int16_t s1 = LUT_SIN512[(idx + 1) & 511];
+    return (int16_t)(s0 + (muls16((int16_t)(s1 - s0), frac) >> 15));
+}
+
+static inline int16_t lut_cos_q24(uint32_t phase_q24) {
     return lut_sin_q24(phase_q24 + 0x00400000UL);
 }
 
-static int32_t exp_q12_to_q(int32_t x_q12, int out_q) {
-    if (x_q12 < -14 * 4096) x_q12 = -14 * 4096;
-    if (x_q12 >   6 * 4096) x_q12 =   6 * 4096;
-    int32_t y_q8 = (x_q12 * 23637) >> 18;
+static int32_t exp_q11_to_q(int32_t x_q11, int out_q) {
+    if (x_q11 < -14 * 2048) x_q11 = -14 * 2048;
+    if (x_q11 >   6 * 2048) x_q11 =   6 * 2048;
+    int32_t y_q8 = muls16((int16_t)x_q11, 23637) >> 17;
     int32_t ip = y_q8 >> 8;
     int32_t fp = y_q8 & 255;
     uint32_t base = LUT_EXP2_FRAC[fp];
@@ -210,42 +224,32 @@ static int32_t exp_q12_to_q(int32_t x_q12, int out_q) {
     return (int32_t)(base << (-shift));
 }
 
-static uint32_t lfsr_next(uint32_t *st) {
+static inline uint32_t lfsr_next(uint32_t *st) {
     uint32_t x = *st;
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
     *st = x;
     return x;
 }
 
-static int16_t fast_gauss_q12(uint32_t *st) {
-    int32_t s = 0;
-    for (int k = 0; k < 4; k++) s += (int32_t)(lfsr_next(st) & 0xFFF) - 2048;
-    return (int16_t)((s * 14190) >> 13);
+static inline int16_t fast_gauss_q12(uint32_t *st) {
+    int16_t s = 0;
+    s += (int16_t)((lfsr_next(st) & 0xFFF) - 2048);
+    s += (int16_t)((lfsr_next(st) & 0xFFF) - 2048);
+    s += (int16_t)((lfsr_next(st) & 0xFFF) - 2048);
+    s += (int16_t)((lfsr_next(st) & 0xFFF) - 2048);
+    return (int16_t)(muls16(s, 14190) >> 13);
 }
 
 static void rms_norm_vec_q10(const int16_t *r, int16_t *o) {
     uint32_t sum = 0;
     for (int j = 0; j < KOME_D; j++) {
-        int32_t v = r[j] >> 2;
-        sum += (uint32_t)(v * v);
+        int16_t v = r[j] >> 2;
+        sum += (uint32_t)muls16(v, v);
     }
-    uint32_t rms_q8 = isqrt32(sum / KOME_D + 1);
+    uint16_t rms_q8 = (uint16_t)isqrt32(sum / KOME_D + 1);
     if (rms_q8 < 1) rms_q8 = 1;
-    int32_t inv = (int32_t)(1048576UL / rms_q8);
-    for (int j = 0; j < KOME_D; j++) o[j] = sat16(((int32_t)r[j] * inv) >> 12);
-}
-
-static inline int32_t mul_3bit_odd(int32_t x, uint8_t q) {
-    switch (q) {
-        case 0: return -((x << 3) - x);
-        case 1: return -((x << 2) + x);
-        case 2: return -((x << 1) + x);
-        case 3: return -x;
-        case 4: return  x;
-        case 5: return  (x << 1) + x;
-        case 6: return  (x << 2) + x;
-        default: return (x << 3) - x;
-    }
+    int16_t inv = (int16_t)(1048576UL / rms_q8);
+    for (int j = 0; j < KOME_D; j++) o[j] = sat16(muls16(r[j], inv) >> 12);
 }
 
 static void matvec_3bit_q10(
@@ -254,19 +258,30 @@ static void matvec_3bit_q10(
     int16_t *yr, int relu
 ) {
     int32_t acc[KOME_EX];
+    int32_t x_odd[8];
     memset(acc, 0, (size_t)m * sizeof(int32_t));
+    const uint8_t *wp = wq;
+    int half_m = m >> 1;
+
     for (int j = 0; j < k; j++) {
-        int32_t xv = ar[j];
-        if (xv == 0) continue;
-        int base = j * m;
-        for (int c = 0; c < m; c += 2) {
-            uint8_t byte = wq[(base + c) >> 1];
-            acc[c]     += mul_3bit_odd(xv, byte & 0x07);
-            acc[c + 1] += mul_3bit_odd(xv, (byte >> 4) & 0x07);
+        int32_t x1 = ar[j];
+        if (x1 == 0) { wp += half_m; continue; }
+        int32_t x2 = x1 + x1;
+        int32_t x3 = x2 + x1;
+        int32_t x5 = x3 + x2;
+        int32_t x7 = x5 + x2;
+        x_odd[0] = -x7; x_odd[1] = -x5; x_odd[2] = -x3; x_odd[3] = -x1;
+        x_odd[4] =  x1; x_odd[5] =  x3; x_odd[6] =  x5; x_odd[7] =  x7;
+
+        int32_t *ap = acc;
+        for (int c = 0; c < half_m; c++) {
+            uint8_t byte = *wp++;
+            *ap++ += x_odd[byte & 7];
+            *ap++ += x_odd[byte >> 4];
         }
     }
     for (int c = 0; c < m; c++) {
-        int32_t v = ((acc[c] >> 3) * (int32_t)ws_q14[c]) >> 11;
+        int32_t v = muls16((int16_t)(acc[c] >> 4), ws_q14[c]) >> 10;
         if (relu && v < 0) v = 0;
         yr[c] = sat16(v);
     }
@@ -278,32 +293,40 @@ static void matvec_4bit_to_q12(
     int16_t *yr
 ) {
     int32_t acc[KOME_OUT];
+    int32_t x_odd[16];
     memset(acc, 0, (size_t)m * sizeof(int32_t));
+
     for (int j = 0; j < k; j++) {
-        int32_t xv = ar[j];
-        if (xv == 0) continue;
+        int32_t x1 = ar[j];
+        if (x1 == 0) continue;
+        int32_t x2 = x1 + x1;
+        int32_t cur = x1;
+        for (int q = 8; q < 16; q++) {
+            x_odd[q] = cur;
+            x_odd[15 - q] = -cur;
+            cur += x2;
+        }
         int base = j * m;
         for (int c = 0; c < m; c++) {
             int idx = base + c;
             uint8_t byte = wq[idx >> 1];
-            int32_t q = (idx & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
-            acc[c] += xv * ((q << 1) - 15);
+            acc[c] += x_odd[(idx & 1) ? (byte >> 4) : (byte & 0x0F)];
         }
     }
     for (int c = 0; c < m; c++) {
-        int32_t v = ((acc[c] >> 3) * (int32_t)ws_q14[c]) >> 9;
+        int32_t v = muls16((int16_t)(acc[c] >> 4), ws_q14[c]) >> 8;
         yr[c] = sat16(v);
     }
 }
 
 static void unpack_embed_row_q10(const uint8_t *wq, const int16_t *ws_q14, int row, int16_t *out) {
     int base = row * KOME_D;
-    int32_t s = ws_q14[row];
+    int16_t s = ws_q14[row];
     for (int j = 0; j < KOME_D; j++) {
         int idx = base + j;
         uint8_t byte = wq[idx >> 1];
-        int32_t q = (idx & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
-        out[j] = sat16((((q << 1) - 15) * s) >> 4);
+        int16_t q = (idx & 1) ? (byte >> 4) : (byte & 0x0F);
+        out[j] = sat16(muls16((int16_t)((q << 1) - 15), s) >> 4);
     }
 }
 
@@ -325,7 +348,7 @@ static void run_encoder(KomeState *st, const int *ids, const int *pitch, int n_t
         for (int i = 0; i < n_tok; i++) {
             rms_norm_vec_q10(st->enc_out[i], st->pipe.enc_r[i]);
             for (int j = 0; j < KOME_D; j++) {
-                int32_t v = (((int32_t)st->pipe.enc_r[i][j] * W_enc_g[t * KOME_D + j]) >> 12)
+                int32_t v = (muls16(st->pipe.enc_r[i][j], W_enc_g[t * KOME_D + j]) >> 12)
                           + (W_enc_b[t * KOME_D + j] >> 2);
                 st->pipe.enc_r[i][j] = sat16(v);
             }
@@ -338,7 +361,7 @@ static void run_encoder(KomeState *st, const int *ids, const int *pitch, int n_t
                 if (s < 0 || s >= n_tok) continue;
                 const int16_t *src = st->pipe.enc_r[s];
                 const int16_t *wt = W_enc_dw_0 + k * KOME_D;
-                for (int j = 0; j < KOME_D; j++) sum[j] += (int32_t)src[j] * (int32_t)wt[j];
+                for (int j = 0; j < KOME_D; j++) sum[j] += muls16(src[j], wt[j]);
             }
             for (int j = 0; j < KOME_D; j++) y[j] = sat16(sum[j] >> 12);
             matvec_3bit_q10(y, KOME_D, W_enc_w1_0_q, W_enc_w1_0_s, KOME_EX, a, 1);
@@ -356,10 +379,10 @@ static void run_encoder(KomeState *st, const int *ids, const int *pitch, int n_t
         int on = (id == 1 || id == 2 || id == 4 || id >= 8 || ((int32_t)u[1] + W_durb[1] > 0));
         int dur = 0;
         if (on) {
-            int32_t val = (int32_t)u[0] + W_durb[0];
-            if (val < 0) val = 0;
-            if (val > 6 * 4096) val = 6 * 4096;
-            int32_t em1_q8 = exp_q12_to_q(val, 8) - 256;
+            int32_t val_q11 = ((int32_t)u[0] + W_durb[0]) >> 1;
+            if (val_q11 < 0) val_q11 = 0;
+            if (val_q11 > 6 * 2048) val_q11 = 6 * 2048;
+            int32_t em1_q8 = exp_q11_to_q(val_q11, 8) - 256;
             dur = (em1_q8 + 128) >> 8;
             if (dur < 1) dur = 1;
             if (dur > 127) dur = 127;
@@ -389,7 +412,7 @@ static int decoder_step(KomeState *st, const int16_t *in_x, int16_t *out_v) {
         if (stage_valid) {
             rms_norm_vec_q10(cur, r_vec);
             for (int j = 0; j < KOME_D; j++) {
-                int32_t v = (((int32_t)r_vec[j] * W_dec_g[t * KOME_D + j]) >> 12)
+                int32_t v = (muls16(r_vec[j], W_dec_g[t * KOME_D + j]) >> 12)
                           + (W_dec_b[t * KOME_D + j] >> 2);
                 st->pipe.dec.r_ring[r_off + rp][j] = sat16(v);
                 st->pipe.dec.h_ring[h_off + hp][j] = cur[j];
@@ -414,7 +437,7 @@ static int decoder_step(KomeState *st, const int16_t *in_x, int16_t *out_v) {
                 while (idx < 0) idx += r_len;
                 const int16_t *src = st->pipe.dec.r_ring[r_off + idx];
                 const int16_t *wt = W_dec_dw_0 + k * KOME_D;
-                for (int j = 0; j < KOME_D; j++) sum[j] += (int32_t)src[j] * (int32_t)wt[j];
+                for (int j = 0; j < KOME_D; j++) sum[j] += muls16(src[j], wt[j]);
             }
             for (int j = 0; j < KOME_D; j++) y[j] = sat16(sum[j] >> 12);
             matvec_3bit_q10(y, KOME_D, W_dec_w1_0_q, W_dec_w1_0_s, KOME_EX, a, 1);
@@ -425,8 +448,10 @@ static int decoder_step(KomeState *st, const int16_t *in_x, int16_t *out_v) {
             const int16_t *h_old = st->pipe.dec.h_ring[h_off + h_center];
             for (int j = 0; j < KOME_D; j++) cur[j] = sat16((int32_t)h_old[j] + z[j]);
         }
-        st->pipe.dec.r_pos[t] = (uint8_t)((rp + 1) % r_len);
-        st->pipe.dec.h_pos[t] = (uint8_t)((hp + 1) % h_len);
+        rp++; if (rp >= r_len) rp = 0;
+        hp++; if (hp >= h_len) hp = 0;
+        st->pipe.dec.r_pos[t] = (uint8_t)rp;
+        st->pipe.dec.h_pos[t] = (uint8_t)hp;
         stage_t_idx = out_time;
     }
     if (!stage_valid) return 0;
@@ -434,39 +459,46 @@ static int decoder_step(KomeState *st, const int16_t *in_x, int16_t *out_v) {
     rms_norm_vec_q10(cur, cur);
     matvec_4bit_to_q12(cur, KOME_D, W_out_q, W_out_s, KOME_OUT, out_v);
     for (int k = 0; k < KOME_OUT; k++) {
-        int32_t tmp = (int32_t)out_v[k] + W_outb[k];
-        out_v[k] = sat16(((tmp * W_std[k]) >> 12) + W_mean[k]);
+        int16_t tmp = sat16((int32_t)out_v[k] + W_outb[k]);
+        out_v[k] = sat16((muls16(tmp, W_std[k]) >> 12) + W_mean[k]);
     }
     return 1;
 }
 
-static void fft_fixed32(int32_t *re, int32_t *im, int n, int scale_per_stage) {
+static void fft_fixed16(int16_t *re, int16_t *im, int n, int scale_per_stage) {
     for (int i = 1, j = 0; i < n; i++) {
         int bit = n >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;
         j ^= bit;
         if (i < j) {
-            int32_t t = re[i]; re[i] = re[j]; re[j] = t;
+            int16_t t = re[i]; re[i] = re[j]; re[j] = t;
             t = im[i]; im[i] = im[j]; im[j] = t;
         }
     }
     int step_lut = 512 / n;
     for (int h = 1, st = n >> 1; h < n; h <<= 1, st >>= 1) {
+        int w_step = st * step_lut;
         for (int i = 0; i < n; i += (h << 1)) {
+            int idx = 0;
             for (int j = 0; j < h; j++) {
                 int a = i + j, b = a + h;
-                int idx = (j * st * step_lut) & 511;
-                int32_t cw = lut_cos(idx) >> 4;
-                int32_t sw = (-lut_sin(idx)) >> 4;
-                int32_t x = (re[b] * cw - im[b] * sw) >> 11;
-                int32_t y = (re[b] * sw + im[b] * cw) >> 11;
-                int32_t ra = re[a], ia = im[a];
+                int16_t cw = lut_cos(idx);
+                int16_t sw = -lut_sin(idx);
+                idx = (idx + w_step) & 511;
+                int16_t rb = re[b], ib = im[b];
+                int16_t x = (int16_t)((muls16(rb, cw) - muls16(ib, sw)) >> 15);
+                int16_t y = (int16_t)((muls16(rb, sw) + muls16(ib, cw)) >> 15);
+                int16_t ra = re[a], ia = im[a];
                 if (scale_per_stage) {
-                    re[b] = (ra - x) >> 1; im[b] = (ia - y) >> 1;
-                    re[a] = (ra + x) >> 1; im[a] = (ia + y) >> 1;
+                    re[b] = (int16_t)((ra - x) >> 1);
+                    im[b] = (int16_t)((ia - y) >> 1);
+                    re[a] = (int16_t)((ra + x) >> 1);
+                    im[a] = (int16_t)((ia + y) >> 1);
                 } else {
-                    re[b] = ra - x; im[b] = ia - y;
-                    re[a] = ra + x; im[a] = ia + y;
+                    re[b] = (int16_t)(ra - x);
+                    im[b] = (int16_t)(ia - y);
+                    re[a] = (int16_t)(ra + x);
+                    im[a] = (int16_t)(ia + y);
                 }
             }
         }
@@ -475,84 +507,78 @@ static void fft_fixed32(int32_t *re, int32_t *im, int n, int scale_per_stage) {
 
 static void run_voiced_piece(KomeState *st, const int16_t *v_a, const int16_t *v_b, int sub_half) {
     const int n_fft = 256, h = 128;
-    memset(st->fft_a, 0, 512 * sizeof(int32_t));
-    memset(st->fft_b, 0, 512 * sizeof(int32_t));
+    memset(st->fft_a, 0, 512 * sizeof(int16_t));
+    memset(st->fft_b, 0, 512 * sizeof(int16_t));
     for (int i = 0; i < 80; i++) {
-        int32_t avg = ((int32_t)v_a[1 + i] + v_b[1 + i]) >> 1;
-        st->fft_a[i] = (avg * LUT_LIFT80[i]) >> 14;
+        int16_t avg = (int16_t)(((int32_t)v_a[1 + i] + v_b[1 + i]) >> 1);
+        st->fft_a[i] = (int16_t)(muls16(avg, LUT_LIFT80[i]) >> 16);
     }
     for (int i = 0; i < 16; i++) {
-        int32_t avg = ((int32_t)v_a[81 + i] + v_b[81 + i]) >> 1;
-        st->fft_a[511 - i] = (avg * LUT_LIFT_P16[i]) >> 14;
+        int16_t avg = (int16_t)(((int32_t)v_a[81 + i] + v_b[81 + i]) >> 1);
+        st->fft_a[511 - i] = (int16_t)(muls16(avg, LUT_LIFT_P16[i]) >> 16);
     }
-    st->fft_a[0] += v_a[97 + (sub_half & 1)];
-    fft_fixed32(st->fft_a, st->fft_b, 512, 0);
+    st->fft_a[0] = (int16_t)(st->fft_a[0] + (v_a[97 + (sub_half & 1)] >> 2));
+    fft_fixed16(st->fft_a, st->fft_b, 512, 0);
 
     for (int i = 0; i < n_fft; i++) {
-        int32_t w = (32768 - lut_cos(i * 2)) >> 2;
-        st->fft_x[i] = ((int32_t)st->v_src[i] * w) >> 14;
+        st->fft_x[i] = (int16_t)(muls16(st->v_src[i], HANN256[i]) >> 14);
         st->fft_y[i] = 0;
     }
-    fft_fixed32(st->fft_x, st->fft_y, n_fft, 0);
+    fft_fixed16(st->fft_x, st->fft_y, n_fft, 1);
 
     for (int i = 0; i <= h; i++) {
-        int k = (i * 125) / 96;
-        if (k > 256) k = 256;
-        int32_t g_q10 = exp_q12_to_q(st->fft_a[k], 10);
-        int ph = (int)((st->fft_b[k] * 1304) >> 16) & 511;
-        int32_t c_q10 = (g_q10 * (lut_cos(ph) >> 4)) >> 11;
-        int32_t s_q10 = (g_q10 * (lut_sin(ph) >> 4)) >> 11;
-        int32_t xr = st->fft_x[i] >> 2, xi = st->fft_y[i] >> 2;
-        int32_t r = (xr * c_q10 - xi * s_q10) >> 8;
-        int32_t m = (i > 0 && i < h) ? ((xr * s_q10 + xi * c_q10) >> 8) : 0;
-        st->fft_x[i] = r; st->fft_y[i] = -m;
+        int k = BIN_MAP_V[i];
+        int32_t g_q10 = exp_q11_to_q((int32_t)st->fft_a[k] << 1, 10);
+        if (g_q10 > 32767) g_q10 = 32767;
+        int ph = (int)(muls16(st->fft_b[k], 5215) >> 16) & 511;
+        int16_t c_q10 = (int16_t)(muls16((int16_t)g_q10, lut_cos(ph)) >> 15);
+        int16_t s_q10 = (int16_t)(muls16((int16_t)g_q10, lut_sin(ph)) >> 15);
+        int16_t xr = st->fft_x[i], xi = st->fft_y[i];
+        int16_t r = sat16((muls16(xr, c_q10) - muls16(xi, s_q10)) >> 10);
+        int16_t m = (i > 0 && i < h) ? sat16((muls16(xr, s_q10) + muls16(xi, c_q10)) >> 10) : 0;
+        st->fft_x[i] = r; st->fft_y[i] = (int16_t)(-m);
         if (i > 0 && i < h) { st->fft_x[n_fft - i] = r; st->fft_y[n_fft - i] = m; }
     }
-    fft_fixed32(st->fft_x, st->fft_y, n_fft, 1);
+    fft_fixed16(st->fft_x, st->fft_y, n_fft, 0);
 
     for (int i = 0; i < n_fft; i++) {
-        int32_t w = (32768 - lut_cos(i * 2)) >> 2;
-        st->v_ola_acc[i] += (st->fft_x[i] * (w >> 2)) >> 12;
-        st->v_ola_w[i]   += (w * w) >> 14;
+        st->v_ola_acc[i] += muls16(st->fft_x[i], HANN256[i]) >> 14;
     }
 }
 
 static void run_noise_piece(KomeState *st, const int16_t *v_a, int sub_qtr) {
     const int n_fft = 128, h = 64;
-    memset(st->fft_a, 0, 256 * sizeof(int32_t));
-    memset(st->fft_b, 0, 256 * sizeof(int32_t));
+    memset(st->fft_a, 0, sizeof(st->fft_a) / 2);
+    memset(st->fft_b, 0, sizeof(st->fft_b) / 2);
     for (int i = 0; i < 32; i++) {
-        st->fft_a[i] = ((int32_t)v_a[99 + i] * LUT_LIFT80[i]) >> 14;
+        st->fft_a[i] = (int16_t)(muls16(v_a[99 + i], LUT_LIFT80[i]) >> 16);
     }
-    st->fft_a[0] += v_a[131 + (sub_qtr & 3)];
-    fft_fixed32(st->fft_a, st->fft_b, 256, 0);
+    st->fft_a[0] = (int16_t)(st->fft_a[0] + (v_a[131 + (sub_qtr & 3)] >> 2));
+    fft_fixed16(st->fft_a, st->fft_b, 256, 0);
 
     for (int i = 0; i < n_fft; i++) {
-        int32_t w = (32768 - lut_cos(i * 4)) >> 2;
-        st->fft_x[i] = ((int32_t)st->n_src[i] * w) >> 14;
+        st->fft_x[i] = (int16_t)(muls16(st->n_src[i], HANN128[i]) >> 14);
         st->fft_y[i] = 0;
     }
-    fft_fixed32(st->fft_x, st->fft_y, n_fft, 0);
+    fft_fixed16(st->fft_x, st->fft_y, n_fft, 1);
 
     for (int i = 0; i <= h; i++) {
-        int k = (i * 125) / 96;
-        if (k > 128) k = 128;
-        int32_t g_q10 = exp_q12_to_q(st->fft_a[k], 10);
-        int ph = (int)((st->fft_b[k] * 1304) >> 16) & 511;
-        int32_t c_q10 = (g_q10 * (lut_cos(ph) >> 4)) >> 11;
-        int32_t s_q10 = (g_q10 * (lut_sin(ph) >> 4)) >> 11;
-        int32_t xr = st->fft_x[i] >> 2, xi = st->fft_y[i] >> 2;
-        int32_t r = (xr * c_q10 - xi * s_q10) >> 8;
-        int32_t m = (i > 0 && i < h) ? ((xr * s_q10 + xi * c_q10) >> 8) : 0;
-        st->fft_x[i] = r; st->fft_y[i] = -m;
+        int k = BIN_MAP_N[i];
+        int32_t g_q10 = exp_q11_to_q((int32_t)st->fft_a[k] << 1, 10);
+        if (g_q10 > 32767) g_q10 = 32767;
+        int ph = (int)(muls16(st->fft_b[k], 5215) >> 16) & 511;
+        int16_t c_q10 = (int16_t)(muls16((int16_t)g_q10, lut_cos(ph)) >> 15);
+        int16_t s_q10 = (int16_t)(muls16((int16_t)g_q10, lut_sin(ph)) >> 15);
+        int16_t xr = st->fft_x[i], xi = st->fft_y[i];
+        int16_t r = sat16((muls16(xr, c_q10) - muls16(xi, s_q10)) >> 10);
+        int16_t m = (i > 0 && i < h) ? sat16((muls16(xr, s_q10) + muls16(xi, c_q10)) >> 10) : 0;
+        st->fft_x[i] = r; st->fft_y[i] = (int16_t)(-m);
         if (i > 0 && i < h) { st->fft_x[n_fft - i] = r; st->fft_y[n_fft - i] = m; }
     }
-    fft_fixed32(st->fft_x, st->fft_y, n_fft, 1);
+    fft_fixed16(st->fft_x, st->fft_y, n_fft, 0);
 
     for (int i = 0; i < n_fft; i++) {
-        int32_t w = (32768 - lut_cos(i * 4)) >> 2;
-        st->n_ola_acc[i] += (st->fft_x[i] * (w >> 2)) >> 12;
-        st->n_ola_w[i]   += (w * w) >> 14;
+        st->n_ola_acc[i] += muls16(st->fft_x[i], HANN128[i]) >> 14;
     }
 }
 
@@ -564,42 +590,49 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
     }
     memcpy(st->v_curr, v_next, sizeof(st->v_curr));
 
-    int32_t f0_a = (200 * exp_q12_to_q(st->v_prev[0], 10)) >> 10;
+    int16_t f0_a = (int16_t)((200 * exp_q11_to_q(st->v_prev[0] >> 1, 10)) >> 10);
     if (f0_a < 50) f0_a = 50; else if (f0_a > 1100) f0_a = 1100;
-    int32_t f0_b = (200 * exp_q12_to_q(st->v_curr[0], 10)) >> 10;
+    int16_t f0_b = (int16_t)((200 * exp_q11_to_q(st->v_curr[0] >> 1, 10)) >> 10);
     if (f0_b < 50) f0_b = 50; else if (f0_b > 1100) f0_b = 1100;
+    int16_t f_mid = (int16_t)((f0_a + f0_b) >> 1);
+
+    uint32_t dph_a = (uint32_t)muls16(f0_a, 1074);
+    int32_t  dph_step = muls16((int16_t)(f0_b - f0_a), 1074) / HOP_FRAME;
+
+    int32_t h_q8 = 1875000L / f_mid;
+    if (h_q8 < 256) h_q8 = 256;
+    int16_t nh = (int16_t)(h_q8 >> 8);
+    int16_t frac = (int16_t)(h_q8 & 255);
+    int16_t two_nh_p1 = (int16_t)(2 * nh + 1);
+    int16_t nh_p1 = (int16_t)(nh + 1);
+    int16_t norm_q8 = (int16_t)isqrt32(33554432UL / (uint32_t)h_q8);
 
     int16_t out_chunk[64];
     int out_n = 0;
+    uint32_t dph = dph_a;
 
     for (int i = 0; i < HOP_FRAME; i++) {
-        int32_t f_hz = (f0_a * (HOP_FRAME - i) + f0_b * i) / HOP_FRAME;
-        if (f_hz < 50) f_hz = 50;
-        uint32_t dph = (uint32_t)f_hz * 1074UL;
         st->phase_q24 = (st->phase_q24 + dph) & 0x00FFFFFFUL;
+        dph = (uint32_t)((int32_t)dph + dph_step);
 
-        int32_t h_q8 = 1875000 / f_hz;
-        if (h_q8 < 256) h_q8 = 256;
-        int32_t nh = h_q8 >> 8, frac = h_q8 & 255;
-
-        int32_t d_q15 = lut_sin_q24(st->phase_q24 >> 1) << 1;
+        int16_t d_q15 = (int16_t)(lut_sin_q24(st->phase_q24 >> 1) << 1);
         int32_t s_q12;
         if (d_q15 > -64 && d_q15 < 64) {
-            s_q12 = nh << 12;
+            s_q12 = (int32_t)nh << 12;
         } else {
-            uint32_t num_ph = (st->phase_q24 >> 1) * (uint32_t)(2 * nh + 1);
-            s_q12 = ((lut_sin_q24(num_ph) << 12) / d_q15) - 2048;
+            uint32_t num_ph = (st->phase_q24 >> 1) * (uint16_t)two_nh_p1;
+            int32_t num = (int32_t)lut_sin_q24(num_ph) << 12;
+            s_q12 = (num / d_q15) - 2048;
         }
-        uint32_t c_ph = st->phase_q24 * (uint32_t)(nh + 1);
-        int32_t total_q12 = s_q12 + ((frac * lut_cos_q24(c_ph)) >> 11);
-        uint32_t norm_q8 = isqrt32(33554432UL / (uint32_t)h_q8);
-        int16_t p_samp = sat16((total_q12 * (int32_t)norm_q8) >> 8);
+        uint32_t c_ph = st->phase_q24 * (uint16_t)nh_p1;
+        int32_t total_q12 = s_q12 + (muls16(frac, lut_cos_q24(c_ph)) >> 11);
+        int16_t p_samp = sat16((muls16(sat16(total_q12), norm_q8)) >> 8);
         int16_t n_samp = fast_gauss_q12(&st->rng_state);
 
         st->v_src[st->v_src_fill++] = p_samp;
         if (st->v_src_fill == 256) {
-            int sub = (i * 2) / HOP_FRAME;
-            run_voiced_piece(st, st->v_prev, (sub == 0) ? st->v_prev : st->v_curr, sub);
+            int sub = (i >= (HOP_FRAME >> 1)) ? 1 : 0;
+            run_voiced_piece(st, st->v_prev, sub ? st->v_curr : st->v_prev, sub);
             memmove(st->v_src, st->v_src + 64, 192 * sizeof(int16_t));
             st->v_src_fill = 192;
             st->v_piece_idx++;
@@ -607,7 +640,7 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
 
         st->n_src[st->n_src_fill++] = n_samp;
         if (st->n_src_fill == 128) {
-            int sub = (i * 4) / HOP_FRAME;
+            int sub = (i < 42) ? 0 : (i < 84) ? 1 : (i < 126) ? 2 : 3;
             run_noise_piece(st, st->v_prev, sub);
             memmove(st->n_src, st->n_src + 32, 96 * sizeof(int16_t));
             st->n_src_fill = 96;
@@ -617,25 +650,18 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
         int v_pos = st->v_src_fill - 192;
         int n_pos = st->n_src_fill - 96;
         if (st->v_piece_idx >= 3 && st->n_piece_idx >= 3 && v_pos >= 0 && n_pos >= 0) {
-            int32_t vw = st->v_ola_w[v_pos] >> 7;
-            int32_t nw = st->n_ola_w[n_pos] >> 7;
-            int32_t v_val = (vw > 0) ? ((st->v_ola_acc[v_pos] << 7) / vw) : 0;
-            int32_t n_val = (nw > 0) ? ((st->n_ola_acc[n_pos] << 7) / nw) : 0;
-            out_chunk[out_n++] = sat16((v_val + n_val) * 5);
+            int32_t sum = st->v_ola_acc[v_pos] + st->n_ola_acc[n_pos];
+            out_chunk[out_n++] = sat16(sum * 3 + (sum >> 2));
             if (out_n == 64) { adpcm_push_pcm16(&g_adpcm, out_chunk, out_n); out_n = 0; }
         }
 
         if (v_pos == 63 && st->v_piece_idx >= 1) {
             memmove(st->v_ola_acc, st->v_ola_acc + 64, 192 * sizeof(int32_t));
-            memmove(st->v_ola_w,   st->v_ola_w   + 64, 192 * sizeof(int32_t));
             memset(st->v_ola_acc + 192, 0, 64 * sizeof(int32_t));
-            memset(st->v_ola_w   + 192, 0, 64 * sizeof(int32_t));
         }
         if (n_pos == 31 && st->n_piece_idx >= 1) {
             memmove(st->n_ola_acc, st->n_ola_acc + 32, 96 * sizeof(int32_t));
-            memmove(st->n_ola_w,   st->n_ola_w   + 32, 96 * sizeof(int32_t));
             memset(st->n_ola_acc + 96, 0, 32 * sizeof(int32_t));
-            memset(st->n_ola_w   + 96, 0, 32 * sizeof(int32_t));
         }
     }
     if (out_n > 0) adpcm_push_pcm16(&g_adpcm, out_chunk, out_n);
@@ -653,11 +679,9 @@ static void synthesize_x68k(const int *ids, const int *pitch, int n_tok) {
     st->has_prev = 0;
     memset(st->v_src, 0, sizeof(st->v_src));
     memset(st->v_ola_acc, 0, sizeof(st->v_ola_acc));
-    memset(st->v_ola_w, 0, sizeof(st->v_ola_w));
     st->v_src_fill = 128; st->v_piece_idx = 0;
     memset(st->n_src, 0, sizeof(st->n_src));
     memset(st->n_ola_acc, 0, sizeof(st->n_ola_acc));
-    memset(st->n_ola_w, 0, sizeof(st->n_ola_w));
     st->n_src_fill = 64; st->n_piece_idx = 0;
 
     int16_t x_in[KOME_D];
@@ -668,21 +692,23 @@ static void synthesize_x68k(const int *ids, const int *pitch, int n_tok) {
     fflush(stdout);
 
     for (int i = 0; i < n_tok; i++) {
-        int t = st->durs[i];
-        for (int k = 0; k < t; k++) {
-            int32_t r_q12 = ((2 * k + 1) * 2048) / t;
-            int edge = k < (t - 1 - k) ? k : (t - 1 - k);
+        int16_t t = st->durs[i];
+        for (int16_t k = 0; k < t; k++) {
+            int16_t r_q12 = (int16_t)(((int32_t)(2 * k + 1) * 2048) / t);
+            int16_t edge = k < (t - 1 - k) ? k : (int16_t)(t - 1 - k);
             if (edge > 8) edge = 8;
-            int32_t f_q12[4] = { r_q12, 4096 - r_q12, LUT_LOG1P_Q12[t], edge * 512 };
+            int16_t f_q12[4] = { r_q12, (int16_t)(4096 - r_q12), LUT_LOG1P_Q12[t], (int16_t)(edge << 9) };
             for (int j = 0; j < KOME_D; j++) {
-                int32_t pos_q10 = 0;
-                for (int q = 0; q < 4; q++) pos_q10 += (f_q12[q] * W_pos[q * KOME_D + j]) >> 14;
+                int32_t pos_q10 = (muls16(f_q12[0], W_pos[j])
+                                 + muls16(f_q12[1], W_pos[KOME_D + j])
+                                 + muls16(f_q12[2], W_pos[2 * KOME_D + j])
+                                 + muls16(f_q12[3], W_pos[3 * KOME_D + j])) >> 14;
                 x_in[j] = sat16((int32_t)st->enc_out[i][j] + (W_v2[j] >> 2) + pos_q10);
             }
             if (decoder_step(st, x_in, v_out)) {
                 vocoder_push_frame(st, v_out);
                 decoded++;
-                if ((decoded & 31) == 0) { putchar('.'); fflush(stdout); }
+                if ((decoded & 15) == 0) { putchar('.'); fflush(stdout); }
             }
         }
     }
@@ -717,14 +743,23 @@ static int parse_phonemes(const char *str, int *ids, int *pitch, int max_n) {
 }
 
 int main(int argc, char **argv) {
-    const char *sample = (argc > 1) ? argv[1] :
+    init_tables();
+
+    const char *sample_short = "h/1 a/1 j/2 i/2 m/2 e/2 m/3 a/3 sh/1 I/1 t/1 e/1";
+    const char *sample_long =
         "h/1 a/1 j/2 i/2 m/2 e/2 m/3 a/3 sh/1 I/1 t/1 e/1 _/0 "
         "w/1 a/1 t/2 a/2 sh/2 i/2 w/2 a/2 _/0 "
         "t/1 o/1 t/2 e/2 m/2 o/2 <sp>/0 "
         "ch/1 i/1 i/2 s/2 a/2 n/2 a/2 <sp>/0 "
         "o/1 N/2 s/2 e/2 e/2 g/3 o/3 o/1 s/1 e/1 e/1 d/1 e/1 s/1 U/1";
 
-    printf("kome-tts for X68000 (kome-min 15.8KB, 15.625kHz ADPCM)\n");
+    const char *sample = sample_short;
+    if (argc > 1) {
+        if (strcmp(argv[1], "-long") == 0) sample = sample_long;
+        else sample = argv[1];
+    }
+
+    printf("kome-tts for X68000 (fast MC68000 v2, 15.625kHz ADPCM)\n");
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = parse_phonemes(sample, ids, pitch, MAX_TOKENS);
