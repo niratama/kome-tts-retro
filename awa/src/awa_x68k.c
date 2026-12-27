@@ -15,6 +15,7 @@
 #include "awa_model_fixed.h"
 #include "awa_model_x68k.h"
 #include "awa_g2p_sjis.h"
+#include "../../src/yomi_sjis.h"
 
 #define AWA_VOCAB      56
 #define AWA_N_PROS     16
@@ -852,11 +853,25 @@ static void compute_minphase_from_z(const int16_t *z, int ch, const int16_t *cb_
 static int g_g2p_cs = 0, g_dec_cs = 0, g_voc_cs = 0;
 #endif
 
-static int synthesize_awa_x68k(const char *text, int out_sr) {
+static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
 #ifdef __m68k__
     struct iocs_time tg0 = _iocs_ontime();
 #endif
-    int L = text_to_ids_pit(text, g_ids, g_pit, MAX_TOKS);
+    int L = 0;
+    if (use_yomi) {
+        static int y_ids[MAX_TOKS], y_pit[MAX_TOKS];
+        int k;
+        printf("G2P (mame-yomi)... ");
+        fflush(stdout);
+        L = yomi_sjis_to_phonemes(text, y_ids, y_pit, MAX_TOKS);
+        printf("%d tokens\n", L);
+        for (k = 0; k < L; k++) {
+            g_ids[k] = (uint8_t)y_ids[k];
+            g_pit[k] = (uint8_t)y_pit[k];
+        }
+    } else {
+        L = text_to_ids_pit(text, g_ids, g_pit, MAX_TOKS);
+    }
     if (L <= 0) return 0;
 
 #ifdef __m68k__
@@ -1142,25 +1157,53 @@ static const uint8_t DEFAULT_SJIS[] = {
     0x82,0xF1, 0x82,0xAB, 0x82,0xC5, 0x82,0xB7, 0x82,0xCB, 0x81,0x42, 0x00
 };
 
+static void print_help(void) {
+    printf("awa-tts for X68000 (awa-v6: 2KB neural TTS + switchable SJIS G2P)\n");
+    printf("Usage: awa68k.x [options] [text]\n");
+    printf("Options:\n");
+    printf("  -awa      Use awa-g2p G2P (1,200 kanji + alnum, ultra-fast, default)\n");
+    printf("  -yomi     Use mame-yomi G2P (5,330 kanji, high accuracy, slower)\n");
+    printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
+    printf("  -10k      Output 10.417 kHz ADPCM (smaller buffer)\n");
+    printf("  -help     Show this help message\n");
+    printf("Examples:\n");
+    printf("  awa68k.x\n");
+    printf("  awa68k.x -yomi <SJIS text>\n");
+    printf("  awa68k.x -10k <SJIS text>\n");
+}
+
 int main(int argc, char **argv) {
     const char *text = (const char *)DEFAULT_SJIS;
     int sr = 15625;
     int adpcm_mode = 0x0403;
+    int use_yomi = 0;
 
     int i;
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-10k") == 0) {
+        if (strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "-h") == 0 ||
+            strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-?") == 0) {
+            print_help();
+            return 0;
+        } else if (strcmp(argv[i], "-10k") == 0) {
             sr = 10417;
             adpcm_mode = 0x0303;
+        } else if (strcmp(argv[i], "-15k") == 0) {
+            sr = 15625;
+            adpcm_mode = 0x0403;
+        } else if (strcmp(argv[i], "-yomi") == 0 || strcmp(argv[i], "-mame") == 0) {
+            use_yomi = 1;
+        } else if (strcmp(argv[i], "-awa") == 0) {
+            use_yomi = 0;
         } else {
             text = argv[i];
         }
     }
 
-    printf("awa-tts for X68000 (awa-v5 SJIS-G2P + 15kHz 256pt Vocoder, %d Hz ADPCM)\n", sr);
+    printf("awa-tts for X68000 (awa-v6 %s + 15kHz 256pt, %d Hz ADPCM)\n",
+           use_yomi ? "mame-yomi" : "awa-g2p", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
-    synthesize_awa_x68k(text, sr);
+    synthesize_awa_x68k(text, sr, use_yomi);
     struct iocs_time t1 = _iocs_ontime();
     int elapsed_cs = t1.sec - t0.sec;
     if (elapsed_cs < 0) elapsed_cs += 8640000;
@@ -1176,7 +1219,7 @@ int main(int argc, char **argv) {
     printf("Finished.\n");
 #else
     (void)adpcm_mode;
-    synthesize_awa_x68k(text, sr);
+    synthesize_awa_x68k(text, sr, use_yomi);
     FILE *fp = fopen("out_awa_x68k.pcm", "wb");
     if (fp) {
         fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
