@@ -1387,7 +1387,7 @@ static int has_sjis_bytes(const char *s) {
 }
 
 static void print_help(void) {
-    printf("kome-tts for X68000 (v11: 15.8KB neural TTS + SJIS mame-yomi G2P)\n");
+    printf("kome-tts for X68000 (v12: 15.8KB neural TTS + SJIS mame-yomi 16b-ASM)\n");
     printf("Usage: kome68k.x [options] [text|phonemes]\n");
     printf("Options:\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
@@ -1433,7 +1433,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 (v11 SJIS-G2P-ASM + FULL-ASM, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 (v12 SJIS-G2P-16bASM + FULL-ASM, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = 0;

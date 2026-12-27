@@ -1158,7 +1158,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("awa-tts for X68000 (awa-v7: 2KB neural TTS + switchable SJIS G2P)\n");
+    printf("awa-tts for X68000 (awa-v8: 2KB neural TTS + switchable SJIS G2P)\n");
     printf("Usage: awa68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -awa      Use awa-g2p G2P (1,200 kanji + alnum, ultra-fast, default)\n");
@@ -1199,7 +1199,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("awa-tts for X68000 (awa-v7 %s + 15kHz 256pt, %d Hz ADPCM)\n",
+    printf("awa-tts for X68000 (awa-v8 %s + 15kHz 256pt, %d Hz ADPCM)\n",
            use_yomi ? "mame-yomi" : "awa-g2p", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();

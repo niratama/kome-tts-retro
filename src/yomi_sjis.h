@@ -151,59 +151,62 @@ static void yomi_unpack_2bit_row(
  */
 #ifdef __m68k__
 /*
- * MC68000 register-resident block-4 2-bit matvec kernel:
- * Computes 4 output accumulators (d4..d7) across all k rows with ZERO MULS.W,
- * ZERO memory traffic for acc/xo, and instant zero-skip on ReLU zeros!
+ * MC68000 16-bit register-resident block-4 2-bit matvec kernel:
+ * - Pre-compressed non-zero rows: (x1, x3, skip_bytes) computed ONCE per matvec
+ * - 16-bit ADD.W / SUB.W / MOVE.W (matches 68000 16-bit bus, half the cycles of 32-bit!)
+ * - MSB-first add.b %d0,%d0 (4 cyc vs lsr.b 6 cyc)
+ * - ZERO MULS.W, ZERO memory traffic for acc[4] (resident in d4..d7)
  */
-#define YOMI_2BIT_STEP(reg, l1, l2, l3, l4) \
-    "lsr.b   #1,%%d0\n\t" \
+#define YOMI_2BIT_WSTEP(reg, l1, l2, l3, l4) \
+    "add.b   %%d0,%%d0\n\t" \
     "bcs.s   " #l1 "f\n\t" \
-    "lsr.b   #1,%%d0\n\t" \
+    "add.b   %%d0,%%d0\n\t" \
     "bcs.s   " #l2 "f\n\t" \
-    "sub.l   %%d2," reg "\n\t" \
+    "sub.w   %%d2," reg "\n\t" \
     "bra.s   " #l3 "f\n" \
     #l2 ":\n\t" \
-    "add.l   %%d1," reg "\n\t" \
+    "sub.w   %%d1," reg "\n\t" \
     "bra.s   " #l3 "f\n" \
     #l1 ":\n\t" \
-    "lsr.b   #1,%%d0\n\t" \
+    "add.b   %%d0,%%d0\n\t" \
     "bcs.s   " #l4 "f\n\t" \
-    "sub.l   %%d1," reg "\n\t" \
+    "add.w   %%d1," reg "\n\t" \
     "bra.s   " #l3 "f\n" \
     #l4 ":\n\t" \
-    "add.l   %%d2," reg "\n" \
+    "add.w   %%d2," reg "\n" \
     #l3 ":\n\t"
 
-static void yomi_matvec_2bit_blk4_68k(
-    const int32_t *ar, int k, const uint8_t *wp, int stride, int32_t *out4
+typedef struct {
+    int16_t x1;
+    int16_t x3;
+    int16_t skip;
+} YomiNzRow;
+
+static void yomi_matvec_2bit_blk4_16_68k(
+    const YomiNzRow *nz, int nnz, const uint8_t *wp, int16_t *out4
 ) {
-    register const int32_t *a_ar __asm__("a0") = ar;
+    register const YomiNzRow *a_nz __asm__("a0") = nz;
     register const uint8_t *a_wp __asm__("a1") = wp;
-    register int32_t a_st __asm__("a2") = (int32_t)stride;
-    register int16_t d_cnt __asm__("d3") = (int16_t)(k - 1);
-    register int32_t d_a0 __asm__("d4") = 0;
-    register int32_t d_a1 __asm__("d5") = 0;
-    register int32_t d_a2 __asm__("d6") = 0;
-    register int32_t d_a3 __asm__("d7") = 0;
+    register int16_t d_cnt __asm__("d3") = (int16_t)(nnz - 1);
+    register int16_t d_a0 __asm__("d4") = 0;
+    register int16_t d_a1 __asm__("d5") = 0;
+    register int16_t d_a2 __asm__("d6") = 0;
+    register int16_t d_a3 __asm__("d7") = 0;
 
     __asm__ __volatile__ (
         "9:\n\t"
-        "move.l  (%%a0)+,%%d1\n\t"
-        "beq.s   8f\n\t"
+        "move.w  (%%a0)+,%%d1\n\t"
+        "move.w  (%%a0)+,%%d2\n\t"
+        "adda.w  (%%a0)+,%%a1\n\t"
         "move.b  (%%a1),%%d0\n\t"
-        "move.l  %%d1,%%d2\n\t"
-        "add.l   %%d2,%%d2\n\t"
-        "add.l   %%d1,%%d2\n\t"
-        YOMI_2BIT_STEP("%%d4", 1, 2, 3, 4)
-        YOMI_2BIT_STEP("%%d5", 1, 2, 3, 4)
-        YOMI_2BIT_STEP("%%d6", 1, 2, 3, 4)
-        YOMI_2BIT_STEP("%%d7", 1, 2, 3, 4)
-        "8:\n\t"
-        "adda.l  %%a2,%%a1\n\t"
+        YOMI_2BIT_WSTEP("%%d7", 1, 2, 3, 4)
+        YOMI_2BIT_WSTEP("%%d6", 1, 2, 3, 4)
+        YOMI_2BIT_WSTEP("%%d5", 1, 2, 3, 4)
+        YOMI_2BIT_WSTEP("%%d4", 1, 2, 3, 4)
         "dbra    %%d3,9b\n\t"
-        : "+a" (a_ar), "+a" (a_wp), "+d" (d_cnt),
+        : "+a" (a_nz), "+a" (a_wp), "+d" (d_cnt),
           "+d" (d_a0), "+d" (d_a1), "+d" (d_a2), "+d" (d_a3)
-        : "a" (a_st)
+        :
         : "d0", "d1", "d2", "cc"
     );
     out4[0] = d_a0;
@@ -218,16 +221,50 @@ static void yomi_matvec_2bit_i32(
     const uint8_t *wq, const int16_t *ws_q12, int m,
     int32_t *yr, int relu
 ) {
-    int32_t acc[YOMI_DX];
 #ifdef __m68k__
     if ((m & 3) == 0 && k > 0) {
-        int stride = m >> 2;
-        for (int c = 0; c < m; c += 4) {
-            yomi_matvec_2bit_blk4_68k(ar, k, wq + (c >> 2), stride, acc + c);
+        /* Auto-scale input so max(|ar[j]>>in_sh|) <= 32 -> 320*3*32 = 30720 < 32767 (zero int16 overflow!) */
+        int32_t mx = 0;
+        for (int j = 0; j < k; j++) {
+            int32_t a = ar[j] < 0 ? -ar[j] : ar[j];
+            if (a > mx) mx = a;
         }
-    } else
+        int32_t limit = (k <= 160) ? 64 : 32;
+        int in_sh = 0;
+        while ((mx >> in_sh) > limit) in_sh++;
+
+        static YomiNzRow nz[YOMI_DX];
+        int stride = m >> 2;
+        int nnz = 0, prev_j = 0;
+        for (int j = 0; j < k; j++) {
+            int16_t x1 = (int16_t)(ar[j] >> in_sh);
+            if (x1 == 0) continue;
+            nz[nnz].x1 = x1;
+            nz[nnz].x3 = (int16_t)((x1 << 1) + x1);
+            nz[nnz].skip = (int16_t)((j - prev_j) * stride);
+            prev_j = j;
+            nnz++;
+        }
+        if (nnz == 0) {
+            memset(yr, 0, (size_t)m * sizeof(int32_t));
+            return;
+        }
+        int16_t acc16[YOMI_DX];
+        for (int c = 0; c < m; c += 4) {
+            yomi_matvec_2bit_blk4_16_68k(nz, nnz, wq + (c >> 2), acc16 + c);
+        }
+        int rsh = 12 - in_sh;
+        for (int c = 0; c < m; c++) {
+            int32_t v = y_muls16(acc16[c], ws_q12[c]);
+            v = (rsh >= 0) ? (v >> rsh) : (v << (-rsh));
+            if (relu && v < 0) v = 0;
+            yr[c] = v;
+        }
+        return;
+    }
 #endif
     {
+        int32_t acc[YOMI_DX];
         int32_t xo[4];
         memset(acc, 0, (size_t)m * sizeof(int32_t));
 
@@ -256,17 +293,17 @@ static void yomi_matvec_2bit_i32(
                 }
             }
         }
-    }
-    for (int c = 0; c < m; c++) {
-        int32_t a = acc[c];
-        int sh = 0;
-        int32_t aa = a < 0 ? -a : a;
-        while ((aa >> sh) > 32767) sh++;
-        int32_t v = y_muls16((int16_t)(a >> sh), ws_q12[c]);
-        int rsh = 12 - sh;
-        v = (rsh >= 0) ? (v >> rsh) : (v << (-rsh));
-        if (relu && v < 0) v = 0;
-        yr[c] = v;
+        for (int c = 0; c < m; c++) {
+            int32_t a = acc[c];
+            int sh = 0;
+            int32_t aa = a < 0 ? -a : a;
+            while ((aa >> sh) > 32767) sh++;
+            int32_t v = y_muls16((int16_t)(a >> sh), ws_q12[c]);
+            int rsh = 12 - sh;
+            v = (rsh >= 0) ? (v >> rsh) : (v << (-rsh));
+            if (relu && v < 0) v = 0;
+            yr[c] = v;
+        }
     }
 }
 
