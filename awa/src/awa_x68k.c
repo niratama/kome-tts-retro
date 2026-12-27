@@ -761,6 +761,50 @@ static void fft_i16_ex(int16_t *re, int16_t *im, int n, int inv, uint16_t scale_
                 int16_t *pu_r = re + j, *pu_i = im + j;
                 int16_t *pv_r = pu_r + half, *pv_i = pu_i + half;
                 int cnt = n / len;
+#ifdef __m68k__
+                int16_t stride_b = (int16_t)(len << 1);
+                int16_t db = (int16_t)(cnt - 1);
+                int32_t t1, t2;
+                int16_t ur, ui;
+                __asm__ __volatile__ (
+                    "1:\n\t"
+                    "move.w  (%2),%5\n\t"
+                    "move.w  (%3),%6\n\t"
+                    "move.w  %5,%7\n\t"
+                    "move.w  %6,%8\n\t"
+                    "muls.w  %9,%5\n\t"
+                    "muls.w  %10,%6\n\t"
+                    "sub.l   %6,%5\n\t"
+                    "add.l   %5,%5\n\t"
+                    "swap    %5\n\t"
+                    "muls.w  %10,%7\n\t"
+                    "muls.w  %9,%8\n\t"
+                    "add.l   %8,%7\n\t"
+                    "add.l   %7,%7\n\t"
+                    "swap    %7\n\t"
+                    "move.w  (%0),%8\n\t"
+                    "move.w  %8,%6\n\t"
+                    "sub.w   %5,%6\n\t"
+                    "move.w  %6,(%2)\n\t"
+                    "add.w   %5,%8\n\t"
+                    "move.w  %8,(%0)\n\t"
+                    "move.w  (%1),%8\n\t"
+                    "move.w  %8,%6\n\t"
+                    "sub.w   %7,%6\n\t"
+                    "move.w  %6,(%3)\n\t"
+                    "add.w   %7,%8\n\t"
+                    "move.w  %8,(%1)\n\t"
+                    "adda.w  %11,%0\n\t"
+                    "adda.w  %11,%1\n\t"
+                    "adda.w  %11,%2\n\t"
+                    "adda.w  %11,%3\n\t"
+                    "dbra    %4,1b\n\t"
+                    : "+a" (pu_r), "+a" (pu_i), "+a" (pv_r), "+a" (pv_i), "+d" (db),
+                      "=&d" (t1), "=&d" (t2), "=&d" (ur), "=&d" (ui)
+                    : "d" (wr), "d" (wi), "d" (stride_b)
+                    : "cc", "memory"
+                );
+#else
                 for (i = 0; i < cnt; i++) {
                     int16_t rv = *pv_r, iv = *pv_i;
                     int16_t tr = cmul_r_q15(rv, iv, wr, wi);
@@ -770,6 +814,7 @@ static void fft_i16_ex(int16_t *re, int16_t *im, int n, int inv, uint16_t scale_
                     *pu_r = sat16(ur + tr); *pu_i = sat16(ui + ti);
                     pu_r += len; pu_i += len; pv_r += len; pv_i += len;
                 }
+#endif
             }
         }
     }
@@ -1234,7 +1279,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("awa-tts for X68000 (awa-v9: 2KB neural TTS + switchable SJIS G2P)\n");
+    printf("awa-tts for X68000 (awa-v10: 2KB neural TTS + switchable SJIS G2P)\n");
     printf("Usage: awa68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -awa      Use awa-g2p G2P (1,200 kanji + alnum, ultra-fast, default)\n");
@@ -1275,7 +1320,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("awa-tts for X68000 (awa-v9 %s + FUSED-ASM, %d Hz ADPCM)\n",
+    printf("awa-tts for X68000 (awa-v10 %s + FULL-FFT-ASM, %d Hz ADPCM)\n",
            use_yomi ? "mame-yomi" : "awa-g2p", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
