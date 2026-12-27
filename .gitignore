@@ -1,0 +1,7 @@
+toolchains/
+*.o
+*.elf
+*.exe
+*.wav
+*.pcm
+_dbg*
