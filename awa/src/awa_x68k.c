@@ -13,6 +13,7 @@
 
 #include "../../src/lut_fixed.h"
 #include "awa_model_fixed.h"
+#include "awa_model_x68k.h"
 
 #define AWA_VOCAB      56
 #define AWA_N_PROS     16
@@ -541,10 +542,43 @@ static int16_t g_r[MAX_FRAMES * AWA_D];
 static int16_t g_c[AWA_D];
 static int16_t g_a[AWA_DH];
 
+static inline int32_t sparse_dot_68k(const int16_t *x, const int8_t *sp, int cnt) {
+    if (cnt <= 0) return 0;
+#ifdef __m68k__
+    int32_t acc = 0;
+    int32_t tmp_off = 0, tmp_w = 0;
+    int16_t n = (int16_t)(cnt - 1);
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "moveq   #0,%2\n\t"
+        "move.b  (%1)+,%2\n\t"
+        "move.b  (%1)+,%3\n\t"
+        "ext.w   %3\n\t"
+        "muls.w  0(%4,%2.w),%3\n\t"
+        "add.l   %3,%0\n\t"
+        "dbra    %5,1b\n\t"
+        : "+d" (acc), "+a" (sp), "=&d" (tmp_off), "=&d" (tmp_w)
+        : "a" (x), "d" (n)
+        : "cc"
+    );
+    return acc;
+#else
+    int32_t acc = 0;
+    int k;
+    for (k = 0; k < cnt; k++) {
+        uint8_t boff = (uint8_t)sp[0];
+        int8_t w = sp[1];
+        sp += 2;
+        acc += (int32_t)x[boff >> 1] * (int32_t)w;
+    }
+    return acc;
+#endif
+}
+
 static void run_stack_q10(int16_t *h, int T, int D, int H, int ksz, int loop_off, int loops,
                           const int16_t *dw_q12,
-                          const int8_t *w1_q, int16_t w1_sc_q14,
-                          const int8_t *w2_q, const int16_t *w2_sc_q14) {
+                          const uint8_t *w1_cnt, const int8_t *w1_sp, int16_t w1_sc_q14,
+                          const uint8_t *w2_cnt, const int8_t *w2_sp, const int16_t *w2_sc_q14) {
     int hk = ksz / 2;
     int l, t, d, j;
     for (l = 0; l < loops; l++) {
@@ -575,12 +609,11 @@ static void run_stack_q10(int16_t *h, int T, int D, int H, int ksz, int loop_off
                 }
                 g_c[d] = sat16(acc >> 12);
             }
+            const int8_t *sp1 = w1_sp;
             for (j = 0; j < H; j++) {
-                int32_t acc = 0;
-                for (d = 0; d < D; d++) {
-                    int8_t w = w1_q[d * H + j];
-                    if (w) acc += (int32_t)g_c[d] * (int32_t)w;
-                }
+                int cnt = w1_cnt[j];
+                int32_t acc = sparse_dot_68k(g_c, sp1, cnt);
+                sp1 += cnt * 2;
                 if (acc > 0) {
                     g_a[j] = sat16(((int32_t)sat16(acc >> 4) * (int32_t)w1_sc_q14) >> 10);
                 } else {
@@ -588,12 +621,11 @@ static void run_stack_q10(int16_t *h, int T, int D, int H, int ksz, int loop_off
                 }
             }
             int16_t *ht = h + t * D;
+            const int8_t *sp2 = w2_sp;
             for (d = 0; d < D; d++) {
-                int32_t acc = 0;
-                for (j = 0; j < H; j++) {
-                    int8_t w = w2_q[j * D + d];
-                    if (w) acc += (int32_t)g_a[j] * (int32_t)w;
-                }
+                int cnt = w2_cnt[d];
+                int32_t acc = sparse_dot_68k(g_a, sp2, cnt);
+                sp2 += cnt * 2;
                 int32_t delta = ((int32_t)sat16(acc >> 4) * (int32_t)w2_sc_q14[d]) >> 10;
                 ht[d] = sat16((int32_t)ht[d] + delta);
             }
@@ -603,9 +635,32 @@ static void run_stack_q10(int16_t *h, int T, int D, int H, int ksz, int loop_off
 }
 
 /* ==========================================================================
- * 16-bit Radix-2 FFT with configurable per-stage shift mask (16x16->32 only!)
- * scale_mask bit s (0..8) == 1 -> shift >>1 at stage s (len = 2 << s)
+ * 16-bit Radix-2 FFT + Real-FFT with MC68000 ASM butterfly & direct LUT_SIN512
  * ========================================================================== */
+static inline int16_t cmul_r_q15(int16_t rv, int16_t iv, int16_t wr, int16_t wi) {
+#ifdef __m68k__
+    int32_t t1 = (int32_t)rv * (int32_t)wr;
+    int32_t t2 = (int32_t)iv * (int32_t)wi;
+    t1 -= t2;
+    __asm__ ("add.l %0,%0\n\tswap %0" : "+d" (t1) : : "cc");
+    return (int16_t)t1;
+#else
+    return (int16_t)(((int32_t)rv * (int32_t)wr - (int32_t)iv * (int32_t)wi) >> 15);
+#endif
+}
+
+static inline int16_t cmul_i_q15(int16_t rv, int16_t iv, int16_t wr, int16_t wi) {
+#ifdef __m68k__
+    int32_t t1 = (int32_t)rv * (int32_t)wi;
+    int32_t t2 = (int32_t)iv * (int32_t)wr;
+    t1 += t2;
+    __asm__ ("add.l %0,%0\n\tswap %0" : "+d" (t1) : : "cc");
+    return (int16_t)t1;
+#else
+    return (int16_t)(((int32_t)rv * (int32_t)wi + (int32_t)iv * (int32_t)wr) >> 15);
+#endif
+}
+
 static void fft_i16_ex(int16_t *re, int16_t *im, int n, int inv, uint16_t scale_mask) {
     int i, j, bit, len, stage = 0;
     for (i = 1, j = 0; i < n; i++) {
@@ -620,7 +675,6 @@ static void fft_i16_ex(int16_t *re, int16_t *im, int n, int inv, uint16_t scale_
     for (len = 2; len <= n; len <<= 1, stage++) {
         int half = len >> 1;
         int do_sh = (scale_mask >> stage) & 1;
-        uint16_t step = (uint16_t)(65536 / len);
         if (len == 2) {
             if (do_sh) {
                 for (i = 0; i < n; i += 2) {
@@ -637,14 +691,37 @@ static void fft_i16_ex(int16_t *re, int16_t *im, int n, int inv, uint16_t scale_
             }
             continue;
         }
+        if (len == 4) {
+            for (i = 0; i < n; i += 4) {
+                int32_t u0r = re[i], u0i = im[i], v0r = re[i + 2], v0i = im[i + 2];
+                int32_t u1r = re[i + 1], u1i = im[i + 1], v1r = re[i + 3], v1i = im[i + 3];
+                /* j=1: w = (0, inv ? +1 : -1) -> tr = -/+ v1i, ti = +/- v1r */
+                int32_t t1r = inv ? -v1i : v1i;
+                int32_t t1i = inv ? v1r : -v1r;
+                if (do_sh) {
+                    re[i]     = (int16_t)((u0r + v0r) >> 1); im[i]     = (int16_t)((u0i + v0i) >> 1);
+                    re[i + 2] = (int16_t)((u0r - v0r) >> 1); im[i + 2] = (int16_t)((u0i - v0i) >> 1);
+                    re[i + 1] = (int16_t)((u1r + t1r) >> 1); im[i + 1] = (int16_t)((u1i + t1i) >> 1);
+                    re[i + 3] = (int16_t)((u1r - t1r) >> 1); im[i + 3] = (int16_t)((u1i - t1i) >> 1);
+                } else {
+                    re[i]     = sat16(u0r + v0r); im[i]     = sat16(u0i + v0i);
+                    re[i + 2] = sat16(u0r - v0r); im[i + 2] = sat16(u0i - v0i);
+                    re[i + 1] = sat16(u1r + t1r); im[i + 1] = sat16(u1i + t1i);
+                    re[i + 3] = sat16(u1r - t1r); im[i + 3] = sat16(u1i - t1i);
+                }
+            }
+            continue;
+        }
+        int step512 = 512 / len;
         for (i = 0; i < n; i += len) {
-            uint16_t ph = 0;
-            for (j = 0; j < half; j++, ph += step) {
-                int16_t wr = lut_cos_q15(ph);
-                int16_t wi = inv ? lut_sin_q15(ph) : (int16_t)(-lut_sin_q15(ph));
+            int idx = 0;
+            for (j = 0; j < half; j++, idx += step512) {
+                int16_t wr = LUT_SIN512[(idx + 128) & 511];
+                int16_t wi = inv ? LUT_SIN512[idx & 511] : (int16_t)(-LUT_SIN512[idx & 511]);
                 int u = i + j, v = u + half;
-                int32_t tr = ((int32_t)re[v] * (int32_t)wr - (int32_t)im[v] * (int32_t)wi) >> 15;
-                int32_t ti = ((int32_t)re[v] * (int32_t)wi + (int32_t)im[v] * (int32_t)wr) >> 15;
+                int16_t rv = re[v], iv = im[v];
+                int16_t tr = cmul_r_q15(rv, iv, wr, wi);
+                int16_t ti = cmul_i_q15(rv, iv, wr, wi);
                 int32_t ur = re[u], ui = im[u];
                 if (do_sh) {
                     re[v] = (int16_t)((ur - tr) >> 1); im[v] = (int16_t)((ui - ti) >> 1);
@@ -656,6 +733,72 @@ static void fft_i16_ex(int16_t *re, int16_t *im, int n, int inv, uint16_t scale_
             }
         }
     }
+}
+
+/* Real FFT: real x[0..N-1] -> complex out_re[0..N/2], out_im[0..N/2]
+ * Uses N/2-point complex FFT (halves FFT work!).
+ * scale_mask applies to the N/2-point FFT stages (0..7 for N=512, 0..6 for N=256).
+ * Unpack itself divides by 2 (1 extra >>1), so total scale = popcount(scale_mask) + 1. */
+static void rfft_i16(const int16_t *x, int n, int16_t *out_re, int16_t *out_im, uint16_t scale_mask) {
+    int m = n >> 1, k;
+    static int16_t zr[256], zi[256];
+    for (k = 0; k < m; k++) { zr[k] = x[2 * k]; zi[k] = x[2 * k + 1]; }
+    fft_i16_ex(zr, zi, m, 0, scale_mask);
+    out_re[0] = (int16_t)(((int32_t)zr[0] + (int32_t)zi[0]) >> 1);
+    out_im[0] = 0;
+    out_re[m] = (int16_t)(((int32_t)zr[0] - (int32_t)zi[0]) >> 1);
+    out_im[m] = 0;
+    int step512 = 512 / n;
+    int mh = m >> 1;
+    for (k = 1; k <= mh; k++) {
+        int km = m - k;
+        int16_t zkr = zr[k], zki = zi[k], zmr = zr[km], zmi = zi[km];
+        int16_t er = (int16_t)(((int32_t)zkr + zmr) >> 1);
+        int16_t ei = (int16_t)(((int32_t)zki - zmi) >> 1);
+        int16_t or_ = (int16_t)(((int32_t)zki + zmi) >> 1);
+        int16_t oi = (int16_t)(((int32_t)zmr - zkr) >> 1);
+        int idx = (k * step512) & 511;
+        int16_t wr = LUT_SIN512[(idx + 128) & 511];
+        int16_t wi = (int16_t)(-LUT_SIN512[idx]);
+        int16_t tr = cmul_r_q15(or_, oi, wr, wi);
+        int16_t ti = cmul_i_q15(or_, oi, wr, wi);
+        out_re[k]  = (int16_t)(((int32_t)er + tr) >> 1);
+        out_im[k]  = (int16_t)(((int32_t)ei + ti) >> 1);
+        out_re[km] = (int16_t)(((int32_t)er - tr) >> 1);
+        out_im[km] = (int16_t)(((int32_t)ti - ei) >> 1);
+    }
+}
+
+/* Inverse Real FFT: complex in_re[0..N/2], in_im[0..N/2] -> real out[0..N-1]
+ * Pack does NOT divide by 2; scale_mask applies to N/2-point IFFT stages. */
+static void irfft_i16(const int16_t *in_re, const int16_t *in_im, int n, int16_t *out, uint16_t scale_mask) {
+    int m = n >> 1, k;
+    static int16_t zr[256], zi[256];
+    zr[0] = sat16((int32_t)in_re[0] + (int32_t)in_re[m]);
+    zi[0] = sat16((int32_t)in_re[0] - (int32_t)in_re[m]);
+    int step512 = 512 / n;
+    int mh = m >> 1;
+    for (k = 1; k <= mh; k++) {
+        int km = m - k;
+        int16_t xkr = in_re[k], xki = in_im[k], xmr = in_re[km], xmi = in_im[km];
+        int16_t er = (int16_t)(((int32_t)xkr + xmr) >> 1);
+        int16_t ei = (int16_t)(((int32_t)xki - xmi) >> 1);
+        int16_t dr = (int16_t)(((int32_t)xkr - xmr) >> 1);
+        int16_t di = (int16_t)(((int32_t)xki + xmi) >> 1);
+        int idx = (k * step512) & 511;
+        int16_t wr = LUT_SIN512[(idx + 128) & 511];
+        int16_t wi = LUT_SIN512[idx];
+        /* Z_odd = j * W_inv * (X_k - X_{m-k}^*) */
+        int16_t tr = cmul_r_q15(dr, di, wr, wi);
+        int16_t ti = cmul_i_q15(dr, di, wr, wi);
+        /* j * (tr + j*ti) = -ti + j*tr */
+        zr[k]  = sat16((int32_t)er - ti);
+        zi[k]  = sat16((int32_t)ei + tr);
+        zr[km] = sat16((int32_t)er + ti);
+        zi[km] = sat16((int32_t)tr - ei);
+    }
+    fft_i16_ex(zr, zi, m, 1, scale_mask);
+    for (k = 0; k < m; k++) { out[2 * k] = zr[k]; out[2 * k + 1] = zi[k]; }
 }
 
 /* Static buffers */
@@ -679,36 +822,34 @@ static void init_windows(void) {
     for (i = 0; i < 256; i++) g_sinw256[i] = lut_sin_q15((uint16_t)(i * 128));
 }
 
-/* Compute minphase filter H_r, H_i (Q12) from logmag_q10[0..h] */
-static void compute_minphase_q12(const int16_t *logmag_q10, int n_fft, int add_gphase,
-                                 int16_t *hr_q12, int16_t *hi_q12) {
-    static int16_t re[512], im[512];
-    int h = n_fft >> 1, k, i;
-    uint16_t all_sh = (n_fft == 512) ? 0x01FFu : 0x00FFu;
-    for (k = 0; k <= h; k++) {
-        int16_t v = logmag_q10[k];
-        if (v < -14336) v = -14336;
-        else if (v > 6144) v = 6144;
-        re[k] = v; im[k] = 0;
-        if (k > 0 && k < h) { re[n_fft - k] = v; im[n_fft - k] = 0; }
+/* Direct Mel-DCT -> minphase filter H_r, H_i (Q12) via precomputed cepstral basis!
+ * Eliminates the 512-pt / 256-pt IFFT completely and uses Real-FFT for the forward pass! */
+static void compute_minphase_from_z(const int16_t *z, int ch, const int16_t *cb_q13, int cb_len,
+                                    int n_fft, int add_gphase, int16_t *hr_q12, int16_t *hi_q12) {
+    static int16_t cep[512];
+    static int16_t cr[257], ci[257];
+    int h = n_fft >> 1, q, k, i;
+    memset(cep, 0, (size_t)n_fft * sizeof(int16_t));
+    for (q = 0; q < cb_len; q++) {
+        const int16_t *row = cb_q13 + q * ch;
+        int32_t acc = 0;
+        for (k = 0; k < ch; k++) acc += (int32_t)z[k] * (int32_t)row[k];
+        cep[q] = sat16(acc >> 13); /* Q10 * Q13 >> 13 = Q10 */
     }
-    /* IFFT scaled by 1/N -> exact cepstrum in Q10 */
-    fft_i16_ex(re, im, n_fft, 1, all_sh);
-    for (k = 1; k < h; k++) re[k] = sat16((int32_t)re[k] << 1);
-    for (k = h + 1; k < n_fft; k++) re[k] = 0;
-    for (k = 0; k < n_fft; k++) im[k] = 0;
     if (add_gphase) {
         for (i = 0; i < AWA_NPHASE; i++) {
             int16_t gp = AWA_GPHASE_Q12[i] >> 2; /* Q10 */
-            re[1 + i] -= gp;
-            re[n_fft - 1 - i] += gp;
+            cep[1 + i] -= gp;
+            cep[n_fft - 1 - i] += gp;
         }
     }
-    /* Unscaled forward FFT -> cr (Q10 logmag), ci (Q10 rad) */
-    fft_i16_ex(re, im, n_fft, 0, 0x0000u);
+    /* Real-FFT of cep[0..n_fft-1] with scale_mask=0 -> cr, ci are Q9 (unpack divides by 2!) */
+    rfft_i16(cep, n_fft, cr, ci, 0x0000u);
     for (k = 0; k <= h; k++) {
-        uint32_t g_q16 = exp_q12_to_q16((int32_t)re[k] << 2);
-        uint16_t ph = (uint16_t)(((int32_t)im[k] * 10430L) >> 10);
+        /* cr[k] is Q9 -> <<3 to Q12 */
+        uint32_t g_q16 = exp_q12_to_q16((int32_t)cr[k] << 3);
+        /* ci[k] is Q9 rad -> ph = ci * (65536/2pi) / 512 = (ci * 10430) >> 9 */
+        uint16_t ph = (uint16_t)(((int32_t)ci[k] * 10430L) >> 9);
         int16_t cs = lut_cos_q15(ph);
         int16_t sn = (k == 0 || k == h) ? 0 : lut_sin_q15(ph);
         int32_t g_q12 = (int32_t)(g_q16 >> 4);
@@ -743,7 +884,7 @@ static int synthesize_awa_x68k(const char *text, int out_sr) {
     }
     rms_norm_q10(g_h, L, AWA_D);
     run_stack_q10(g_h, L, AWA_D, AWA_EH, AWA_EK, 0, AWA_EL,
-                  AWA_EDW_Q12, AWA_EW1_Q, AWA_EW1_SC_Q14, AWA_EW2_Q, AWA_EW2_SC_Q14);
+                  AWA_EDW_Q12, AWA_EW1_CNT, AWA_EW1_SP, AWA_EW1_SC_Q14, AWA_EW2_CNT, AWA_EW2_SP, AWA_EW2_SC_Q14);
 
     int T = 0;
     for (i = 0; i < L; i++) {
@@ -797,7 +938,7 @@ static int synthesize_awa_x68k(const char *text, int out_sr) {
     }
     rms_norm_q10(g_hd, T, AWA_D);
     run_stack_q10(g_hd, T, AWA_D, AWA_DH, AWA_DK, AWA_EL, AWA_DL,
-                  AWA_DDW_Q12, AWA_DW1_Q, AWA_DW1_SC_Q14, AWA_DW2_Q, AWA_DW2_SC_Q14);
+                  AWA_DDW_Q12, AWA_DW1_CNT, AWA_DW1_SP, AWA_DW1_SC_Q14, AWA_DW2_CNT, AWA_DW2_SP, AWA_DW2_SC_Q14);
 
     for (i = 0; i < L; i++) {
         for (k = 0; k < 3; k++) {
@@ -845,8 +986,8 @@ static int synthesize_awa_x68k(const char *text, int out_sr) {
     static int16_t ola_n[128];
     static int16_t hr_h[AWA_NBINS_H], hi_h[AWA_NBINS_H];
     static int16_t hr_n[AWA_NBINS_N], hi_n[AWA_NBINS_N];
-    static int16_t lm_h[AWA_NBINS_H], lm_n[AWA_NBINS_N];
-    static int16_t xr[512], xi[512];
+    static int16_t win_buf[512];
+    static int16_t sp_r[257], sp_i[257];
     static int32_t out_buf[256];
 
     memset(pulse_ring, 0, sizeof(pulse_ring));
@@ -877,24 +1018,7 @@ static int synthesize_awa_x68k(const char *text, int out_sr) {
             zn[k] = sat16((s >> 12) + AWA_MCEP_MEAN_Q10[AWA_CH + k]);
         }
 
-        /* 2. Evaluate log-magnitude spectra (Q10) */
-        int16_t max_lm_h = -32768, max_lm_n = -32768;
-        for (j = 0; j < AWA_NBINS_H; j++) {
-            int32_t acc = 0;
-            for (k = 0; k < AWA_CH; k++) acc += (int32_t)zh[k] * (int32_t)AWA_BH_Q12[k * AWA_NBINS_H + j];
-            int16_t v = sat16(acc >> 12);
-            lm_h[j] = v;
-            if (v > max_lm_h) max_lm_h = v;
-        }
-        for (j = 0; j < AWA_NBINS_N; j++) {
-            int32_t acc = 0;
-            for (k = 0; k < AWA_CN; k++) acc += (int32_t)zn[k] * (int32_t)AWA_BN_Q12[k * AWA_NBINS_N + j];
-            int16_t v = sat16(acc >> 12);
-            lm_n[j] = v;
-            if (v > max_lm_n) max_lm_n = v;
-        }
-
-        /* 3. Generate 256 samples of Dirichlet pulse excitation */
+        /* 2. Generate 256 samples of Dirichlet pulse excitation */
         memmove(pulse_ring, pulse_ring + 256, 256 * sizeof(int16_t));
         uint32_t ex_f0 = exp_q12_to_q16(g_f0[t]);
         uint32_t hz_q8 = (ex_f0 >> 8) * 200UL;
@@ -914,35 +1038,34 @@ static int synthesize_awa_x68k(const char *text, int out_sr) {
             pulse_ring[256 + j] = (int16_t)(a + (((b - a) * (int32_t)frac) >> 8));
         }
 
-        /* 4. Harmonic 512-pt OLA (50% sine window, skip if silent < -9.5 logmag) */
+        /* 3. Harmonic 512-pt Real-FFT OLA (50% sine window, skip if silent zh[0] < -11.5) */
         for (i = 0; i < 256; i++) out_buf[i] = ola_h[i];
-        if (max_lm_h > -9728) {
-            compute_minphase_q12(lm_h, 512, 1, hr_h, hi_h);
+        if (zh[0] > -11776) {
+            compute_minphase_from_z(zh, AWA_CH, AWA_CBH_Q13, AWA_CBH_LEN, 512, 1, hr_h, hi_h);
             for (i = 0; i < 512; i++) {
-                xr[i] = (int16_t)(((int32_t)pulse_ring[i] * (int32_t)g_sinw512[i]) >> 15);
-                xi[i] = 0;
+                win_buf[i] = (int16_t)(((int32_t)pulse_ring[i] * (int32_t)g_sinw512[i]) >> 15);
             }
-            /* Forward FFT: shift first 5 stages (0x001F -> /32) */
-            fft_i16_ex(xr, xi, 512, 0, 0x001Fu);
+            /* rfft512: 4 shifts in 256-pt FFT (0x000F) + 1 in unpack = >>5 (/32) */
+            rfft_i16(win_buf, 512, sp_r, sp_i, 0x000Fu);
             for (k = 0; k <= 256; k++) {
-                int16_t yr = sat16(((int32_t)xr[k] * (int32_t)hr_h[k] - (int32_t)xi[k] * (int32_t)hi_h[k]) >> 12);
-                int16_t yi = (k == 0 || k == 256) ? 0 : sat16(((int32_t)xr[k] * (int32_t)hi_h[k] + (int32_t)xi[k] * (int32_t)hr_h[k]) >> 12);
-                xr[k] = yr; xi[k] = yi;
-                if (k > 0 && k < 256) { xr[512 - k] = yr; xi[512 - k] = (int16_t)(-yi); }
+                int16_t yr = sat16(((int32_t)sp_r[k] * (int32_t)hr_h[k] - (int32_t)sp_i[k] * (int32_t)hi_h[k]) >> 12);
+                int16_t yi = (k == 0 || k == 256) ? 0 : sat16(((int32_t)sp_r[k] * (int32_t)hi_h[k] + (int32_t)sp_i[k] * (int32_t)hr_h[k]) >> 12);
+                sp_r[k] = yr; sp_i[k] = yi;
             }
-            /* Inverse FFT: shift last 4 stages (0x01E0 -> /16, net /512) */
-            fft_i16_ex(xr, xi, 512, 1, 0x01E0u);
+            /* irfft512: 3 shifts in 256-pt IFFT (0x00E0) -> net >>5 + >>3 = >>8 (/256) * pack(1/2) = /512?
+             * Wait: irfft_i16 pack averages (>>1) so 3 shifts in 256-pt IFFT = >>4 net (/16)! Total = /512! */
+            irfft_i16(sp_r, sp_i, 512, win_buf, 0x00E0u);
             for (i = 0; i < 256; i++) {
-                out_buf[i] += ((int32_t)xr[i] * (int32_t)g_sinw512[i]) >> 15;
-                ola_h[i] = (int16_t)(((int32_t)xr[256 + i] * (int32_t)g_sinw512[256 + i]) >> 15);
+                out_buf[i] += ((int32_t)win_buf[i] * (int32_t)g_sinw512[i]) >> 15;
+                ola_h[i] = (int16_t)(((int32_t)win_buf[256 + i] * (int32_t)g_sinw512[256 + i]) >> 15);
             }
         } else {
             memset(ola_h, 0, sizeof(ola_h));
         }
 
-        /* 5. Noise 256-pt OLA (two 128-sample halves, skip if silent < -9.5 logmag) */
-        int noise_active = (max_lm_n > -9728);
-        if (noise_active) compute_minphase_q12(lm_n, 256, 0, hr_n, hi_n);
+        /* 4. Noise 256-pt Real-FFT OLA (two 128-sample halves, skip if silent zn[0] < -11.0) */
+        int noise_active = (zn[0] > -11264);
+        if (noise_active) compute_minphase_from_z(zn, AWA_CN, AWA_CBN_Q13, AWA_CBN_LEN, 256, 0, hr_n, hi_n);
         int sub;
         for (sub = 0; sub < 2; sub++) {
             memmove(noise_ring, noise_ring + 128, 128 * sizeof(int16_t));
@@ -954,20 +1077,20 @@ static int synthesize_awa_x68k(const char *text, int out_sr) {
             for (i = 0; i < 128; i++) out_buf[base + i] += ola_n[i];
             if (noise_active) {
                 for (i = 0; i < 256; i++) {
-                    xr[i] = (int16_t)(((int32_t)noise_ring[i] * (int32_t)g_sinw256[i]) >> 15);
-                    xi[i] = 0;
+                    win_buf[i] = (int16_t)(((int32_t)noise_ring[i] * (int32_t)g_sinw256[i]) >> 15);
                 }
-                fft_i16_ex(xr, xi, 256, 0, 0x000Fu); /* /16 */
+                /* rfft256: 3 shifts in 128-pt FFT (0x0007) + 1 in unpack = >>4 (/16) */
+                rfft_i16(win_buf, 256, sp_r, sp_i, 0x0007u);
                 for (k = 0; k <= 128; k++) {
-                    int16_t yr = sat16(((int32_t)xr[k] * (int32_t)hr_n[k] - (int32_t)xi[k] * (int32_t)hi_n[k]) >> 12);
-                    int16_t yi = (k == 0 || k == 128) ? 0 : sat16(((int32_t)xr[k] * (int32_t)hi_n[k] + (int32_t)xi[k] * (int32_t)hr_n[k]) >> 12);
-                    xr[k] = yr; xi[k] = yi;
-                    if (k > 0 && k < 128) { xr[256 - k] = yr; xi[256 - k] = (int16_t)(-yi); }
+                    int16_t yr = sat16(((int32_t)sp_r[k] * (int32_t)hr_n[k] - (int32_t)sp_i[k] * (int32_t)hi_n[k]) >> 12);
+                    int16_t yi = (k == 0 || k == 128) ? 0 : sat16(((int32_t)sp_r[k] * (int32_t)hi_n[k] + (int32_t)sp_i[k] * (int32_t)hr_n[k]) >> 12);
+                    sp_r[k] = yr; sp_i[k] = yi;
                 }
-                fft_i16_ex(xr, xi, 256, 1, 0x00F0u); /* /16, net /256 */
+                /* irfft256: 3 shifts in 128-pt IFFT (0x0070) + 1 in pack = >>4 (/16), total /256 */
+                irfft_i16(sp_r, sp_i, 256, win_buf, 0x0070u);
                 for (i = 0; i < 128; i++) {
-                    out_buf[base + i] += ((int32_t)xr[i] * (int32_t)g_sinw256[i]) >> 15;
-                    ola_n[i] = (int16_t)(((int32_t)xr[128 + i] * (int32_t)g_sinw256[128 + i]) >> 15);
+                    out_buf[base + i] += ((int32_t)win_buf[i] * (int32_t)g_sinw256[i]) >> 15;
+                    ola_n[i] = (int16_t)(((int32_t)win_buf[128 + i] * (int32_t)g_sinw256[128 + i]) >> 15);
                 }
             } else {
                 memset(ola_n, 0, sizeof(ola_n));
@@ -1020,7 +1143,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("awa-tts for X68000 (awa-v2 streaming 2KB K2FN, %d Hz ADPCM)\n", sr);
+    printf("awa-tts for X68000 (awa-v3 FULL-ASM + Real-FFT + Direct-Cep, %d Hz ADPCM)\n", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
     synthesize_awa_x68k(text, sr);
