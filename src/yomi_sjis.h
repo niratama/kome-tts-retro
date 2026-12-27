@@ -149,37 +149,111 @@ static void yomi_unpack_2bit_row(
  * 2-bit matvec: (k) [int32 Q8] x (k, m) [2-bit packed, col half-scale Q12] -> (m) [int32 Q8]
  * Uses x_odd[4] = {-3x, -x, +x, +3x}: ZERO multiply in inner loop, ZERO clipping!
  */
+#ifdef __m68k__
+/*
+ * MC68000 register-resident block-4 2-bit matvec kernel:
+ * Computes 4 output accumulators (d4..d7) across all k rows with ZERO MULS.W,
+ * ZERO memory traffic for acc/xo, and instant zero-skip on ReLU zeros!
+ */
+#define YOMI_2BIT_STEP(reg, l1, l2, l3, l4) \
+    "lsr.b   #1,%%d0\n\t" \
+    "bcs.s   " #l1 "f\n\t" \
+    "lsr.b   #1,%%d0\n\t" \
+    "bcs.s   " #l2 "f\n\t" \
+    "sub.l   %%d2," reg "\n\t" \
+    "bra.s   " #l3 "f\n" \
+    #l2 ":\n\t" \
+    "add.l   %%d1," reg "\n\t" \
+    "bra.s   " #l3 "f\n" \
+    #l1 ":\n\t" \
+    "lsr.b   #1,%%d0\n\t" \
+    "bcs.s   " #l4 "f\n\t" \
+    "sub.l   %%d1," reg "\n\t" \
+    "bra.s   " #l3 "f\n" \
+    #l4 ":\n\t" \
+    "add.l   %%d2," reg "\n" \
+    #l3 ":\n\t"
+
+static void yomi_matvec_2bit_blk4_68k(
+    const int32_t *ar, int k, const uint8_t *wp, int stride, int32_t *out4
+) {
+    register const int32_t *a_ar __asm__("a0") = ar;
+    register const uint8_t *a_wp __asm__("a1") = wp;
+    register int32_t a_st __asm__("a2") = (int32_t)stride;
+    register int16_t d_cnt __asm__("d3") = (int16_t)(k - 1);
+    register int32_t d_a0 __asm__("d4") = 0;
+    register int32_t d_a1 __asm__("d5") = 0;
+    register int32_t d_a2 __asm__("d6") = 0;
+    register int32_t d_a3 __asm__("d7") = 0;
+
+    __asm__ __volatile__ (
+        "9:\n\t"
+        "move.l  (%%a0)+,%%d1\n\t"
+        "beq.s   8f\n\t"
+        "move.b  (%%a1),%%d0\n\t"
+        "move.l  %%d1,%%d2\n\t"
+        "add.l   %%d2,%%d2\n\t"
+        "add.l   %%d1,%%d2\n\t"
+        YOMI_2BIT_STEP("%%d4", 1, 2, 3, 4)
+        YOMI_2BIT_STEP("%%d5", 1, 2, 3, 4)
+        YOMI_2BIT_STEP("%%d6", 1, 2, 3, 4)
+        YOMI_2BIT_STEP("%%d7", 1, 2, 3, 4)
+        "8:\n\t"
+        "adda.l  %%a2,%%a1\n\t"
+        "dbra    %%d3,9b\n\t"
+        : "+a" (a_ar), "+a" (a_wp), "+d" (d_cnt),
+          "+d" (d_a0), "+d" (d_a1), "+d" (d_a2), "+d" (d_a3)
+        : "a" (a_st)
+        : "d0", "d1", "d2", "cc"
+    );
+    out4[0] = d_a0;
+    out4[1] = d_a1;
+    out4[2] = d_a2;
+    out4[3] = d_a3;
+}
+#endif
+
 static void yomi_matvec_2bit_i32(
     const int32_t *ar, int k,
     const uint8_t *wq, const int16_t *ws_q12, int m,
     int32_t *yr, int relu
 ) {
     int32_t acc[YOMI_DX];
-    int32_t xo[4];
-    memset(acc, 0, (size_t)m * sizeof(int32_t));
+#ifdef __m68k__
+    if ((m & 3) == 0 && k > 0) {
+        int stride = m >> 2;
+        for (int c = 0; c < m; c += 4) {
+            yomi_matvec_2bit_blk4_68k(ar, k, wq + (c >> 2), stride, acc + c);
+        }
+    } else
+#endif
+    {
+        int32_t xo[4];
+        memset(acc, 0, (size_t)m * sizeof(int32_t));
 
-    for (int j = 0; j < k; j++) {
-        int32_t x1 = ar[j];
-        if (x1 == 0) continue;
-        int32_t x3 = (x1 << 1) + x1;
-        xo[0] = -x3; xo[1] = -x1; xo[2] = x1; xo[3] = x3;
+        for (int j = 0; j < k; j++) {
+            int32_t x1 = ar[j];
+            if (x1 == 0) continue;
+            int32_t x3 = (x1 << 1) + x1;
+            xo[0] = -x3; xo[1] = -x1; xo[2] = x1; xo[3] = x3;
 
-        int base = j * m;
-        if ((base & 3) == 0 && (m & 3) == 0) {
-            const uint8_t *wp = wq + (base >> 2);
-            int32_t *ap = acc;
-            for (int c = 0; c < m; c += 4) {
-                uint8_t byte = *wp++;
-                *ap++ += xo[byte & 3];
-                *ap++ += xo[(byte >> 2) & 3];
-                *ap++ += xo[(byte >> 4) & 3];
-                *ap++ += xo[(byte >> 6) & 3];
-            }
-        } else {
-            for (int c = 0; c < m; c++) {
-                int idx = base + c;
-                uint8_t q = (wq[idx >> 2] >> ((idx & 3) << 1)) & 3;
-                acc[c] += xo[q];
+            int base = j * m;
+            if ((base & 3) == 0 && (m & 3) == 0) {
+                const uint8_t *wp = wq + (base >> 2);
+                int32_t *ap = acc;
+                for (int c = 0; c < m; c += 4) {
+                    uint8_t byte = *wp++;
+                    *ap++ += xo[byte & 3];
+                    *ap++ += xo[(byte >> 2) & 3];
+                    *ap++ += xo[(byte >> 4) & 3];
+                    *ap++ += xo[(byte >> 6) & 3];
+                }
+            } else {
+                for (int c = 0; c < m; c++) {
+                    int idx = base + c;
+                    uint8_t q = (wq[idx >> 2] >> ((idx & 3) << 1)) & 3;
+                    acc[c] += xo[q];
+                }
             }
         }
     }
