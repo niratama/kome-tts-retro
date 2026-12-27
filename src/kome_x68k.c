@@ -27,6 +27,7 @@
 #include "model_fixed.h"
 #include "model_x68k_w.h"
 #include "lut_fixed.h"
+#include "yomi_sjis.h"
 
 #define MAX_TOKENS     96
 #define ADPCM_BUF_SIZE 65000
@@ -1378,6 +1379,13 @@ static int parse_phonemes(const char *str, int *ids, int *pitch, int max_n) {
     return n;
 }
 
+static int has_sjis_bytes(const char *s) {
+    for (const uint8_t *p = (const uint8_t *)s; *p; p++) {
+        if (*p >= 0x80) return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *sample_short = "h/1 a/1 j/2 i/2 m/2 e/2 m/3 a/3 sh/1 I/1 t/1 e/1";
     const char *sample_long =
@@ -1403,19 +1411,35 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 (fast MC68000 v9 FULL-ASM, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 (v10 SJIS-G2P + FULL-ASM, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
-    int n = parse_phonemes(sample, ids, pitch, MAX_TOKENS);
+    int n = 0;
+    int yomi_cs = 0;
 
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
+#endif
+    if (has_sjis_bytes(sample)) {
+        printf("G2P (SJIS mame-yomi)... ");
+        fflush(stdout);
+        n = yomi_sjis_to_phonemes(sample, ids, pitch, MAX_TOKENS);
+        printf("%d tokens\n", n);
+        if (n <= 2) { printf("Nothing to speak.\n"); return 0; }
+    } else {
+        n = parse_phonemes(sample, ids, pitch, MAX_TOKENS);
+    }
+#ifdef __m68k__
+    struct iocs_time ty = _iocs_ontime();
+    yomi_cs = ty.sec - t0.sec;
+    if (yomi_cs < 0) yomi_cs += 8640000;
     synthesize_x68k(ids, pitch, n, sr);
     struct iocs_time t1 = _iocs_ontime();
     int elapsed_cs = t1.sec - t0.sec;
     if (elapsed_cs < 0) elapsed_cs += 8640000;
-    printf("Synthesis time: %d.%02d sec (dec: %d.%02ds, voc: %d.%02ds)\n",
+    printf("Synthesis time: %d.%02d sec (yomi: %d.%02ds, dec: %d.%02ds, voc: %d.%02ds)\n",
            elapsed_cs / 100, elapsed_cs % 100,
+           yomi_cs / 100, yomi_cs % 100,
            g_dec_cs / 100, g_dec_cs % 100,
            g_voc_cs / 100, g_voc_cs % 100);
 
@@ -1426,6 +1450,7 @@ int main(int argc, char **argv) {
     printf("Finished.\n");
 #else
     (void)adpcm_mode;
+    (void)yomi_cs;
     synthesize_x68k(ids, pitch, n, sr);
     FILE *fp = fopen("out_x68k.pcm", "wb");
     if (fp) {
