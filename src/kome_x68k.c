@@ -25,6 +25,7 @@
 #endif
 
 #include "model_fixed.h"
+#include "model_x68k_w.h"
 #include "lut_fixed.h"
 
 #define MAX_TOKENS     96
@@ -291,6 +292,103 @@ static void rms_norm_vec_q10(const int16_t *r, int16_t *o) {
     for (int j = 0; j < KOME_D; j++) o[j] = sat16(muls16(r[j], inv) >> 12);
 }
 
+/*
+ * Ultra-fast MC68000 register-resident 3-bit matvec (block-6 layout)!
+ * Keeps 6 output accumulators in D2..D7 (~31 cycles/weight, skips all zero inputs!).
+ */
+static void matvec_3bit_q10_blk6(
+    const int16_t *ar, int k,
+    const uint8_t *w_blk6, const int16_t *ws_q14, int m,
+    int16_t *yr, int relu
+) {
+    int32_t x_odd_all[KOME_EX][8];
+    int16_t nz_off[KOME_EX];
+    int nz = 0;
+
+    for (int j = 0; j < k; j++) {
+        int32_t x1 = ar[j];
+        if (x1 == 0) continue;
+        int32_t x2 = x1 + x1;
+        int32_t x3 = x2 + x1;
+        int32_t x5 = x3 + x2;
+        int32_t x7 = x5 + x2;
+        int32_t *xo = x_odd_all[nz];
+        xo[0] = -x7; xo[1] = -x5; xo[2] = -x3; xo[3] = -x1;
+        xo[4] =  x1; xo[5] =  x3; xo[6] =  x5; xo[7] =  x7;
+        nz_off[nz] = (int16_t)(j * 6);
+        nz++;
+    }
+
+    if (nz == 0) {
+        memset(yr, 0, (size_t)m * sizeof(int16_t));
+        return;
+    }
+
+    int blocks = m / 6;
+    int blk_stride = k * 6;
+    const uint8_t *blk_ptr = w_blk6;
+
+    for (int b = 0; b < blocks; b++, blk_ptr += blk_stride) {
+        int32_t out6[6];
+#ifdef __m68k__
+        const int32_t *p_xodd = &x_odd_all[0][0];
+        const int16_t *p_nz = nz_off;
+        int16_t cnt = (int16_t)(nz - 1);
+        int32_t idx_d = 0;
+        const uint8_t *w_ptr;
+        __asm__ volatile (
+            "moveq   #0,%%d2\n\t"
+            "moveq   #0,%%d3\n\t"
+            "moveq   #0,%%d4\n\t"
+            "moveq   #0,%%d5\n\t"
+            "moveq   #0,%%d6\n\t"
+            "moveq   #0,%%d7\n\t"
+            "1:\n\t"
+            "move.l  %5,%4\n\t"
+            "adda.w  (%1)+,%4\n\t"
+            "move.b  (%4)+,%3\n\t"
+            "add.l   0(%0,%3.w),%%d2\n\t"
+            "move.b  (%4)+,%3\n\t"
+            "add.l   0(%0,%3.w),%%d3\n\t"
+            "move.b  (%4)+,%3\n\t"
+            "add.l   0(%0,%3.w),%%d4\n\t"
+            "move.b  (%4)+,%3\n\t"
+            "add.l   0(%0,%3.w),%%d5\n\t"
+            "move.b  (%4)+,%3\n\t"
+            "add.l   0(%0,%3.w),%%d6\n\t"
+            "move.b  (%4)+,%3\n\t"
+            "add.l   0(%0,%3.w),%%d7\n\t"
+            "lea     32(%0),%0\n\t"
+            "dbra    %2,1b\n\t"
+            "movem.l %%d2-%%d7,(%6)\n\t"
+            : "+a"(p_xodd), "+a"(p_nz), "+d"(cnt), "+d"(idx_d), "=&a"(w_ptr)
+            : "a"(blk_ptr), "a"(out6)
+            : "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc"
+        );
+#else
+        int32_t d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+        for (int t = 0; t < nz; t++) {
+            const uint8_t *w6 = blk_ptr + nz_off[t];
+            const int32_t *xo = x_odd_all[t];
+            d2 += xo[w6[0] >> 2];
+            d3 += xo[w6[1] >> 2];
+            d4 += xo[w6[2] >> 2];
+            d5 += xo[w6[3] >> 2];
+            d6 += xo[w6[4] >> 2];
+            d7 += xo[w6[5] >> 2];
+        }
+        out6[0] = d2; out6[1] = d3; out6[2] = d4;
+        out6[3] = d5; out6[4] = d6; out6[5] = d7;
+#endif
+        int c0 = b * 6;
+        for (int u = 0; u < 6; u++) {
+            int32_t v = muls16((int16_t)(out6[u] >> 4), ws_q14[c0 + u]) >> 10;
+            if (relu && v < 0) v = 0;
+            yr[c0 + u] = sat16(v);
+        }
+    }
+}
+
 static void matvec_3bit_q10(
     const int16_t *ar, int k,
     const uint8_t *wq, const int16_t *ws_q14, int m,
@@ -481,8 +579,8 @@ static int decoder_step(KomeState *st, const int16_t *in_x, int16_t *out_v) {
                 for (int j = 0; j < KOME_D; j++) sum[j] += muls16(src[j], wt[j]);
             }
             for (int j = 0; j < KOME_D; j++) y[j] = sat16(sum[j] >> 12);
-            matvec_3bit_q10(y, KOME_D, W_dec_w1_0_q, W_dec_w1_0_s, KOME_EX, a, 1);
-            matvec_3bit_q10(a, KOME_EX, W_dec_w2_0_q, W_dec_w2_0_s, KOME_D, z, 0);
+            matvec_3bit_q10_blk6(y, KOME_D, W_dec_w1_0_blk6, W_dec_w1_0_s, KOME_EX, a, 1);
+            matvec_3bit_q10_blk6(a, KOME_EX, W_dec_w2_0_blk6, W_dec_w2_0_s, KOME_D, z, 0);
 
             int h_center = hp - rad;
             if (h_center < 0) h_center += h_len;
@@ -898,8 +996,13 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
     memcpy(st->v_prev, st->v_curr, sizeof(st->v_prev));
 }
 
+static int g_dec_cs = 0;
+static int g_voc_cs = 0;
+
 static void synthesize_x68k(const int *ids, const int *pitch, int n_tok, int sr) {
     KomeState *st = &g_state;
+    g_dec_cs = 0;
+    g_voc_cs = 0;
     adpcm_init(&g_adpcm);
     run_encoder(st, ids, pitch, n_tok);
 
@@ -908,6 +1011,8 @@ static void synthesize_x68k(const int *ids, const int *pitch, int n_tok, int sr)
     st->hop_frame = (sr == 15625) ? 167 : 111;
     st->phase_q24 = 0;
     st->rng_state = 0x12345678UL;
+    st->noise_idx = 0;
+    st->n_active = 0;
     st->has_prev = 0;
     memset(st->v_src, 0, sizeof(st->v_src));
     memset(st->v_ola, 0, sizeof(st->v_ola));
@@ -937,16 +1042,50 @@ static void synthesize_x68k(const int *ids, const int *pitch, int n_tok, int sr)
                                  + muls16(f_q12[3], W_pos[3 * KOME_D + j])) >> 14;
                 x_in[j] = sat16((int32_t)st->enc_out[i][j] + (W_v2[j] >> 2) + pos_q10);
             }
-            if (decoder_step(st, x_in, v_out)) {
+#ifdef __m68k__
+            int td0 = _iocs_ontime().sec;
+#endif
+            int got = decoder_step(st, x_in, v_out);
+#ifdef __m68k__
+            int td1 = _iocs_ontime().sec;
+            int ddt = td1 - td0; if (ddt < 0) ddt += 8640000;
+            g_dec_cs += ddt;
+#endif
+            if (got) {
+#ifdef __m68k__
+                int tv0 = _iocs_ontime().sec;
+#endif
                 vocoder_push_frame(st, v_out);
+#ifdef __m68k__
+                int tv1 = _iocs_ontime().sec;
+                int vdt = tv1 - tv0; if (vdt < 0) vdt += 8640000;
+                g_voc_cs += vdt;
+#endif
                 decoded++;
                 if ((decoded & 15) == 0) { putchar('.'); fflush(stdout); }
             }
         }
     }
     for (int f = 0; f < DEC_LATENCY; f++) {
-        if (decoder_step(st, NULL, v_out)) {
+#ifdef __m68k__
+        int td0 = _iocs_ontime().sec;
+#endif
+        int got = decoder_step(st, NULL, v_out);
+#ifdef __m68k__
+        int td1 = _iocs_ontime().sec;
+        int ddt = td1 - td0; if (ddt < 0) ddt += 8640000;
+        g_dec_cs += ddt;
+#endif
+        if (got) {
+#ifdef __m68k__
+            int tv0 = _iocs_ontime().sec;
+#endif
             vocoder_push_frame(st, v_out);
+#ifdef __m68k__
+            int tv1 = _iocs_ontime().sec;
+            int vdt = tv1 - tv0; if (vdt < 0) vdt += 8640000;
+            g_voc_cs += vdt;
+#endif
             decoded++;
         }
     }
@@ -999,7 +1138,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 (fast MC68000 v7 Real-FFT, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 (fast MC68000 v8 ASM, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = parse_phonemes(sample, ids, pitch, MAX_TOKENS);
@@ -1010,7 +1149,10 @@ int main(int argc, char **argv) {
     struct iocs_time t1 = _iocs_ontime();
     int elapsed_cs = t1.sec - t0.sec;
     if (elapsed_cs < 0) elapsed_cs += 8640000;
-    printf("Synthesis time: %d.%02d sec\n", elapsed_cs / 100, elapsed_cs % 100);
+    printf("Synthesis time: %d.%02d sec (dec: %d.%02ds, voc: %d.%02ds)\n",
+           elapsed_cs / 100, elapsed_cs % 100,
+           g_dec_cs / 100, g_dec_cs % 100,
+           g_voc_cs / 100, g_voc_cs % 100);
 
     printf("Playing ADPCM (%d Hz)...\n", sr);
     _iocs_adpcmmod(0);

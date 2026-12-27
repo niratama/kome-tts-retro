@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN_PATH = os.path.join(ROOT, "models", "voice-16kb.bin")
 OUT_REF_H = os.path.join(ROOT, "src", "model_ref.h")
 OUT_FIX_H = os.path.join(ROOT, "src", "model_fixed.h")
+OUT_X68K_W_H = os.path.join(ROOT, "src", "model_x68k_w.h")
 
 
 def load_voice_bin(path):
@@ -174,12 +175,47 @@ def write_fixed_header(cfg, tensors, raw_quant, meta, out_path):
     return total_rom_bytes
 
 
+def write_x68k_block6_header(raw_quant, meta, out_path):
+    """
+    Generate unpacked, block-6 reordered, pre-scaled (q * 4) byte tables
+    for MC68000 register-resident matvec_3bit_q10 (D2..D7 accumulators).
+    Layout: [m/6][k][6], each byte = q * 4 in {0,4,8,12,16,20,24,28}.
+    """
+    total_bytes = 0
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("/* Auto-generated block-6 offset weights for MC68000 asm matvec */\n")
+        f.write("#ifndef MODEL_X68K_W_H\n#define MODEL_X68K_W_H\n\n")
+        f.write("#include <stdint.h>\n\n")
+        for name in ["dec.w1.0", "dec.w2.0"]:
+            k, m = meta[name]["shape"]
+            assert m % 6 == 0, f"{name} m={m} must be divisible by 6"
+            q = raw_quant[name]["q"]
+            arr = []
+            for b in range(m // 6):
+                c0 = b * 6
+                for j in range(k):
+                    base = j * m + c0
+                    for u in range(6):
+                        arr.append(q[base + u] * 4)
+            total_bytes += len(arr)
+            cname = c_name(name) + "_blk6"
+            f.write(f"static const uint8_t {cname}[{len(arr)}] = {{\n")
+            for i in range(0, len(arr), 18):
+                f.write("    " + ", ".join(f"{x:2d}" for x in arr[i : i + 18]) + ",\n")
+            f.write("};\n\n")
+        f.write(f"/* Total unpacked block-6 weight ROM: {total_bytes} bytes */\n")
+        f.write("#endif /* MODEL_X68K_W_H */\n")
+    return total_bytes
+
+
 def main():
     cfg, tensors, raw_quant, meta = load_voice_bin(BIN_PATH)
     write_ref_header(cfg, tensors, OUT_REF_H)
     rom_bytes = write_fixed_header(cfg, tensors, raw_quant, meta, OUT_FIX_H)
+    blk6_bytes = write_x68k_block6_header(raw_quant, meta, OUT_X68K_W_H)
     print(f"Wrote {OUT_REF_H}")
     print(f"Wrote {OUT_FIX_H} (ROM footprint: {rom_bytes:,} bytes = {rom_bytes/1024:.2f} KB)")
+    print(f"Wrote {OUT_X68K_W_H} (Block-6 weights: {blk6_bytes:,} bytes = {blk6_bytes/1024:.2f} KB)")
 
 
 if __name__ == "__main__":
