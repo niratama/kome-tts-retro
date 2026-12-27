@@ -594,22 +594,145 @@ static void fft_fixed16(int16_t *re, int16_t *im, int n, int scale_per_stage) {
     }
 }
 
-/* Compute voiced & noise spectral filters ONCE per frame (huge speedup!) */
+/*
+ * Real-input Forward FFT of length N (N = 128, 256, 512) using N/2-point complex FFT!
+ * Input:  src[0..N-1] (real)
+ * Output: out_re[0..N/2], out_im[0..N/2]
+ * Cuts FFT compute roughly in HALF compared to complex FFT!
+ */
+static void rfft_fixed16(
+    const int16_t *src, int16_t *out_re, int16_t *out_im,
+    int n, int scale_per_stage
+) {
+    int m = n >> 1;
+    int16_t *zr = out_re;
+    int16_t *zi = out_im;
+    for (int k = 0; k < m; k++) {
+        zr[k] = src[k << 1];
+        zi[k] = src[(k << 1) + 1];
+    }
+    fft_fixed16(zr, zi, m, scale_per_stage);
+
+    /* Unpack DC and Nyquist */
+    int16_t z0r = zr[0], z0i = zi[0];
+    if (scale_per_stage) {
+        out_re[0] = (int16_t)((z0r + z0i) >> 1);
+        out_im[0] = 0;
+        out_re[m] = (int16_t)((z0r - z0i) >> 1);
+        out_im[m] = 0;
+    } else {
+        out_re[0] = (int16_t)(z0r + z0i);
+        out_im[0] = 0;
+        out_re[m] = (int16_t)(z0r - z0i);
+        out_im[m] = 0;
+    }
+
+    int step = 512 / n;
+    int half_m = m >> 1;
+    for (int k = 1; k < half_m; k++) {
+        int nk = m - k;
+        int16_t zkr = zr[k],  zki = zi[k];
+        int16_t znr = zr[nk], zni = zi[nk];
+
+        int16_t er = (int16_t)((zkr + znr) >> 1);
+        int16_t ei = (int16_t)((zki - zni) >> 1);
+        int16_t or_ = (int16_t)((zki + zni) >> 1);
+        int16_t oi  = (int16_t)((znr - zkr) >> 1);
+
+        int idx = (k * step) & 511;
+        int16_t cw = lut_cos(idx);
+        int16_t sw = -lut_sin(idx);
+        int16_t tr = (int16_t)((muls16(or_, cw) - muls16(oi, sw)) >> 15);
+        int16_t ti = (int16_t)((muls16(or_, sw) + muls16(oi, cw)) >> 15);
+
+        if (scale_per_stage) {
+            out_re[k]  = (int16_t)((er + tr) >> 1);
+            out_im[k]  = (int16_t)((ei + ti) >> 1);
+            out_re[nk] = (int16_t)((er - tr) >> 1);
+            out_im[nk] = (int16_t)((ti - ei) >> 1);
+        } else {
+            out_re[k]  = (int16_t)(er + tr);
+            out_im[k]  = (int16_t)(ei + ti);
+            out_re[nk] = (int16_t)(er - tr);
+            out_im[nk] = (int16_t)(ti - ei);
+        }
+    }
+    /* k = m/2: W_N^(N/4) = -j -> X[m/2] = conj(Z[m/2]) */
+    if (scale_per_stage) {
+        out_re[half_m] = (int16_t)(zr[half_m] >> 1);
+        out_im[half_m] = (int16_t)((-zi[half_m]) >> 1);
+    } else {
+        out_re[half_m] = zr[half_m];
+        out_im[half_m] = (int16_t)(-zi[half_m]);
+    }
+}
+
+/*
+ * Real-output Inverse FFT of length N (unscaled, since forward RFFT already divided by N!)
+ * Input:  in_re[0..N/2], in_im[0..N/2] (Hermitian spectrum)
+ * Output: dst[0..N-1] (real)
+ */
+static void irfft_fixed16(
+    const int16_t *in_re, const int16_t *in_im, int16_t *dst,
+    int16_t *tmp_r, int16_t *tmp_i, int n
+) {
+    int m = n >> 1;
+    /* Pack Z[k] for IFFT: Z[k] = E[k] + j * W_N^{+k} * O[k], then take conj for forward FFT */
+    tmp_r[0] = (int16_t)(in_re[0] + in_re[m]);
+    tmp_i[0] = (int16_t)(-(in_re[0] - in_re[m]));
+
+    int step = 512 / n;
+    int half_m = m >> 1;
+    for (int k = 1; k < half_m; k++) {
+        int nk = m - k;
+        int16_t xkr = in_re[k],  xki = in_im[k];
+        int16_t xnr = in_re[nk], xni = in_im[nk];
+
+        int16_t er = (int16_t)(xkr + xnr);
+        int16_t ei = (int16_t)(xki - xni);
+        int16_t dr = (int16_t)(xkr - xnr);
+        int16_t di = (int16_t)(xki + xni);
+
+        /* Multiply (dr + j*di) by j * W_N^{+k} = (-sin + j*cos) */
+        int idx = (k * step) & 511;
+        int16_t cw = lut_cos(idx);
+        int16_t sw = lut_sin(idx);
+        /* (dr + j*di) * (-sw + j*cw) = (-dr*sw - di*cw) + j*(dr*cw - di*sw) */
+        int16_t tr = (int16_t)((-muls16(dr, sw) - muls16(di, cw)) >> 15);
+        int16_t ti = (int16_t)(( muls16(dr, cw) - muls16(di, sw)) >> 15);
+
+        /* Store conj(Z[k]) and conj(Z[m-k]) so forward fft_fixed16 computes IFFT */
+        tmp_r[k]  = (int16_t)(er + tr);
+        tmp_i[k]  = (int16_t)(-(ei + ti));
+        tmp_r[nk] = (int16_t)(er - tr);
+        tmp_i[nk] = (int16_t)(-(ti - ei));
+    }
+    tmp_r[half_m] = (int16_t)(in_re[half_m] << 1);
+    tmp_i[half_m] = (int16_t)(in_im[half_m] << 1);
+
+    fft_fixed16(tmp_r, tmp_i, m, 0);
+    for (int k = 0; k < m; k++) {
+        dst[k << 1]       = tmp_r[k];
+        dst[(k << 1) + 1] = (int16_t)(-tmp_i[k]);
+    }
+}
+
+/* Compute voiced & noise spectral filters ONCE per frame using Real FFT! */
 static void update_frame_filters(KomeState *st) {
-    /* 1. Voiced filter (512-pt cepstrum FFT -> 129 bins) */
-    memset(st->fft_a, 0, sizeof(st->fft_a));
-    memset(st->fft_b, 0, sizeof(st->fft_b));
+    /* 1. Voiced filter (512-pt Real FFT -> 256-pt complex FFT -> 129 bins) */
+    int16_t cep[512];
+    memset(cep, 0, sizeof(cep));
     for (int i = 0; i < 80; i++) {
         int16_t avg = (int16_t)(((int32_t)st->v_prev[1 + i] + st->v_curr[1 + i]) >> 1);
-        st->fft_a[i] = (int16_t)(muls16(avg, LUT_LIFT80[i]) >> 16);
+        cep[i] = (int16_t)(muls16(avg, LUT_LIFT80[i]) >> 16);
     }
     for (int i = 0; i < 16; i++) {
         int16_t avg = (int16_t)(((int32_t)st->v_prev[81 + i] + st->v_curr[81 + i]) >> 1);
-        st->fft_a[511 - i] = (int16_t)(muls16(avg, LUT_LIFT_P16[i]) >> 16);
+        cep[511 - i] = (int16_t)(muls16(avg, LUT_LIFT_P16[i]) >> 16);
     }
     int16_t v_gain_avg = (int16_t)(((int32_t)st->v_prev[97] + st->v_prev[98]) >> 3);
-    st->fft_a[0] = (int16_t)(st->fft_a[0] + v_gain_avg);
-    fft_fixed16(st->fft_a, st->fft_b, 512, 0);
+    cep[0] = (int16_t)(cep[0] + v_gain_avg);
+    rfft_fixed16(cep, st->fft_a, st->fft_b, 512, 0);
 
     for (int i = 0; i <= 128; i++) {
         int k = BIN_MAP_V[i];
@@ -620,22 +743,20 @@ static void update_frame_filters(KomeState *st) {
         st->v_filt_s[i] = (int16_t)(muls16((int16_t)g_q10, lut_sin(ph)) >> 15);
     }
 
-    /* 2. Noise filter (256-pt cepstrum FFT -> 65 bins); skip if noise floor is negligible */
+    /* 2. Noise filter (256-pt Real FFT -> 128-pt complex FFT -> 65 bins) */
     int16_t n_gain_avg = (int16_t)(((int32_t)st->v_prev[131] + st->v_prev[132]
                                   + st->v_prev[133] + st->v_prev[134]) >> 4);
     int16_t n_dc_q10 = (int16_t)((muls16(st->v_prev[99], LUT_LIFT80[0]) >> 16) + n_gain_avg);
-    /* If DC log-gain < -6.0 (Q10: -6144), noise is inaudible -> skip cepstrum & waveform FFTs! */
     if (n_dc_q10 < -6144) {
         st->n_active = 0;
         return;
     }
-    memset(st->fft_a, 0, 256 * sizeof(int16_t));
-    memset(st->fft_b, 0, 256 * sizeof(int16_t));
+    memset(cep, 0, 256 * sizeof(int16_t));
     for (int i = 0; i < 32; i++) {
-        st->fft_a[i] = (int16_t)(muls16(st->v_prev[99 + i], LUT_LIFT80[i]) >> 16);
+        cep[i] = (int16_t)(muls16(st->v_prev[99 + i], LUT_LIFT80[i]) >> 16);
     }
-    st->fft_a[0] = (int16_t)(st->fft_a[0] + n_gain_avg);
-    fft_fixed16(st->fft_a, st->fft_b, 256, 0);
+    cep[0] = (int16_t)(cep[0] + n_gain_avg);
+    rfft_fixed16(cep, st->fft_a, st->fft_b, 256, 0);
 
     int32_t n_peak_g = 0;
     for (int i = 0; i <= 64; i++) {
@@ -650,50 +771,46 @@ static void update_frame_filters(KomeState *st) {
     st->n_active = (n_peak_g >= 24) ? 1 : 0;
 }
 
-/* 50% OLA voiced piece: analysis Hann window, synthesis direct add (COLA sum=1.0) */
+/* 50% OLA voiced piece using 256-pt Real FFT / IRFFT (128-pt complex FFT!) */
 static void run_voiced_piece(KomeState *st) {
     const int n_fft = 256, h = 128;
+    int16_t wsrc[256];
     for (int i = 0; i < n_fft; i++) {
-        st->fft_x[i] = (int16_t)(muls16(st->v_src[i], HANN256[i]) >> 14);
-        st->fft_y[i] = 0;
+        wsrc[i] = (int16_t)(muls16(st->v_src[i], HANN256[i]) >> 14);
     }
-    fft_fixed16(st->fft_x, st->fft_y, n_fft, 1);
+    rfft_fixed16(wsrc, st->fft_x, st->fft_y, n_fft, 1);
 
     for (int i = 0; i <= h; i++) {
         int16_t c = st->v_filt_c[i], s = st->v_filt_s[i];
         int16_t xr = st->fft_x[i], xi = st->fft_y[i];
-        int16_t r = sat16((muls16(xr, c) - muls16(xi, s)) >> 10);
-        int16_t m = (i > 0 && i < h) ? sat16((muls16(xr, s) + muls16(xi, c)) >> 10) : 0;
-        st->fft_x[i] = r; st->fft_y[i] = (int16_t)(-m);
-        if (i > 0 && i < h) { st->fft_x[n_fft - i] = r; st->fft_y[n_fft - i] = m; }
+        st->fft_x[i] = sat16((muls16(xr, c) - muls16(xi, s)) >> 10);
+        st->fft_y[i] = (i > 0 && i < h) ? sat16((muls16(xr, s) + muls16(xi, c)) >> 10) : 0;
     }
-    fft_fixed16(st->fft_x, st->fft_y, n_fft, 0);
+    irfft_fixed16(st->fft_x, st->fft_y, wsrc, st->fft_a, st->fft_b, n_fft);
 
     for (int i = 0; i < n_fft; i++) {
-        st->v_ola[i] += muls16(st->fft_x[i], HANN256[i]) >> 14;
+        st->v_ola[i] += muls16(wsrc[i], HANN256[i]) >> 14;
     }
 }
 
 static void run_noise_piece(KomeState *st) {
     const int n_fft = 128, h = 64;
+    int16_t wsrc[128];
     for (int i = 0; i < n_fft; i++) {
-        st->fft_x[i] = (int16_t)(muls16(st->n_src[i], HANN128[i]) >> 14);
-        st->fft_y[i] = 0;
+        wsrc[i] = (int16_t)(muls16(st->n_src[i], HANN128[i]) >> 14);
     }
-    fft_fixed16(st->fft_x, st->fft_y, n_fft, 1);
+    rfft_fixed16(wsrc, st->fft_x, st->fft_y, n_fft, 1);
 
     for (int i = 0; i <= h; i++) {
         int16_t c = st->n_filt_c[i], s = st->n_filt_s[i];
         int16_t xr = st->fft_x[i], xi = st->fft_y[i];
-        int16_t r = sat16((muls16(xr, c) - muls16(xi, s)) >> 10);
-        int16_t m = (i > 0 && i < h) ? sat16((muls16(xr, s) + muls16(xi, c)) >> 10) : 0;
-        st->fft_x[i] = r; st->fft_y[i] = (int16_t)(-m);
-        if (i > 0 && i < h) { st->fft_x[n_fft - i] = r; st->fft_y[n_fft - i] = m; }
+        st->fft_x[i] = sat16((muls16(xr, c) - muls16(xi, s)) >> 10);
+        st->fft_y[i] = (i > 0 && i < h) ? sat16((muls16(xr, s) + muls16(xi, c)) >> 10) : 0;
     }
-    fft_fixed16(st->fft_x, st->fft_y, n_fft, 0);
+    irfft_fixed16(st->fft_x, st->fft_y, wsrc, st->fft_a, st->fft_b, n_fft);
 
     for (int i = 0; i < n_fft; i++) {
-        st->n_ola[i] += muls16(st->fft_x[i], HANN128[i]) >> 14;
+        st->n_ola[i] += muls16(wsrc[i], HANN128[i]) >> 14;
     }
 }
 
@@ -882,7 +999,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 (fast MC68000 v6, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 (fast MC68000 v7 Real-FFT, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = parse_phonemes(sample, ids, pitch, MAX_TOKENS);
