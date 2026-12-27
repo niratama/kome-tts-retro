@@ -186,17 +186,18 @@ def write_x68k_block6_header(raw_quant, meta, out_path):
         f.write("/* Auto-generated block-6 offset weights for MC68000 asm matvec */\n")
         f.write("#ifndef MODEL_X68K_W_H\n#define MODEL_X68K_W_H\n\n")
         f.write("#include <stdint.h>\n\n")
-        for name in ["dec.w1.0", "dec.w2.0"]:
+        for name in ["dec.w1.0", "dec.w2.0", "out"]:
             k, m = meta[name]["shape"]
-            assert m % 6 == 0, f"{name} m={m} must be divisible by 6"
+            m_pad = ((m + 5) // 6) * 6
             q = raw_quant[name]["q"]
             arr = []
-            for b in range(m // 6):
+            for b in range(m_pad // 6):
                 c0 = b * 6
                 for j in range(k):
                     base = j * m + c0
                     for u in range(6):
-                        arr.append(q[base + u] * 4)
+                        qv = q[base + u] if (c0 + u < m) else 0
+                        arr.append(qv * 4)
             total_bytes += len(arr)
             cname = c_name(name) + "_blk6"
             f.write(f"static const uint8_t {cname}[{len(arr)}] = {{\n")

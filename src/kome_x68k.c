@@ -167,6 +167,7 @@ typedef struct {
     int16_t v_filt_s[129]; /* Q10 */
     int16_t n_filt_c[65];  /* Q10 */
     int16_t n_filt_s[65];  /* Q10 */
+    uint8_t v_active;      /* 0 = skip voiced FFT/IFFT on silent frames */
     uint8_t n_active;      /* 0 = skip noise FFT/IFFT this frame */
     uint16_t noise_idx;    /* index into LUT_GAUSS512 */
 
@@ -194,6 +195,9 @@ static int16_t HANN256[256];
 static int16_t HANN128[128];
 static uint8_t BIN_MAP_V[129];
 static uint8_t BIN_MAP_N[65];
+/* Contiguous twiddle pairs (cw, -sw) for FFT stages h=4,8,16,32,64,128 (j=1..h-1) */
+static int16_t FFT_TW[256][2];
+static int16_t FFT_TW_OFF[8]; /* start index in FFT_TW for h = 4,8,16,32,64,128 */
 
 static inline int16_t sat16(int32_t x) {
     if (x > 32767) return 32767;
@@ -226,6 +230,18 @@ static void init_tables(int sr) {
     for (int i = 0; i <= 64; i++) {
         int k = (int)(((int32_t)i * 128 * (sr / 125)) / (64 * (24000 / 125)));
         BIN_MAP_N[i] = (uint8_t)(k > 128 ? 128 : k);
+    }
+    /* Precompute contiguous twiddle tables for FFT stages h = 4..128 */
+    int pos = 0;
+    for (int s = 0, h = 4; h <= 128; s++, h <<= 1) {
+        FFT_TW_OFF[s] = (int16_t)pos;
+        int w_step = 256 / h; /* 512 / (2*h) */
+        for (int j = 1; j < h; j++) {
+            int idx = (j * w_step) & 511;
+            FFT_TW[pos][0] = lut_cos(idx);
+            FFT_TW[pos][1] = (int16_t)(-lut_sin(idx));
+            pos++;
+        }
     }
 }
 
@@ -285,16 +301,103 @@ static void rms_norm_vec_q10(const int16_t *r, int16_t *o) {
         int16_t v = r[j] >> 2;
         sum += (uint32_t)muls16(v, v);
     }
-    /* sum / 48: approximate using >> 4 then / 3 or fast shift */
-    uint16_t rms_q8 = (uint16_t)isqrt32((sum >> 4) / 3 + 1);
-    if (rms_q8 < 1) rms_q8 = 1;
+    /* sum / 48 == (sum >> 4) / 3; fast isqrt starting at bit 24 */
+    uint32_t n = (sum >> 4) / 3 + 1;
+    uint32_t res = 0, bit = 1UL << 24;
+    while (bit > n) bit >>= 2;
+    while (bit != 0) {
+        if (n >= res + bit) { n -= res + bit; res = (res >> 1) + bit; }
+        else res >>= 1;
+        bit >>= 2;
+    }
+    uint16_t rms_q8 = (uint16_t)(res ? res : 1);
     int16_t inv = (int16_t)(1048576UL / rms_q8);
     for (int j = 0; j < KOME_D; j++) o[j] = sat16(muls16(r[j], inv) >> 12);
 }
 
 /*
- * Ultra-fast MC68000 register-resident 3-bit matvec (block-6 layout)!
- * Keeps 6 output accumulators in D2..D7 (~31 cycles/weight, skips all zero inputs!).
+ * Dense sequential MC68000 block-6 matvec (for dec.w1.0: 48->96, nearly 100% nonzero).
+ * Zero offset calculation in inner loop: just (%a3)+ sequential reads!
+ */
+static void matvec_3bit_q10_dense6(
+    const int16_t *ar, int k,
+    const uint8_t *w_blk6, const int16_t *ws_q14, int m,
+    int16_t *yr, int relu
+) {
+    int32_t x_odd_all[KOME_D][8];
+    for (int j = 0; j < k; j++) {
+        int32_t x1 = ar[j];
+        int32_t x2 = x1 + x1;
+        int32_t x3 = x2 + x1;
+        int32_t x5 = x3 + x2;
+        int32_t x7 = x5 + x2;
+        int32_t *xo = x_odd_all[j];
+        xo[0] = -x7; xo[1] = -x5; xo[2] = -x3; xo[3] = -x1;
+        xo[4] =  x1; xo[5] =  x3; xo[6] =  x5; xo[7] =  x7;
+    }
+
+    int blocks = m / 6;
+    const uint8_t *blk_ptr = w_blk6;
+
+    for (int b = 0; b < blocks; b++) {
+        int32_t out6[6];
+#ifdef __m68k__
+        const int32_t *p_xodd = &x_odd_all[0][0];
+        int16_t cnt = (int16_t)(k - 1);
+        int32_t idx_d = 0;
+        __asm__ volatile (
+            "moveq   #0,%%d2\n\t"
+            "moveq   #0,%%d3\n\t"
+            "moveq   #0,%%d4\n\t"
+            "moveq   #0,%%d5\n\t"
+            "moveq   #0,%%d6\n\t"
+            "moveq   #0,%%d7\n\t"
+            "1:\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d2\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d3\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d4\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d5\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d6\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d7\n\t"
+            "lea     32(%1),%1\n\t"
+            "dbra    %2,1b\n\t"
+            "movem.l %%d2-%%d7,(%4)\n\t"
+            : "+a"(blk_ptr), "+a"(p_xodd), "+d"(cnt), "+d"(idx_d)
+            : "a"(out6)
+            : "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc"
+        );
+#else
+        int32_t d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+        for (int j = 0; j < k; j++) {
+            const int32_t *xo = x_odd_all[j];
+            d2 += xo[*blk_ptr++ >> 2];
+            d3 += xo[*blk_ptr++ >> 2];
+            d4 += xo[*blk_ptr++ >> 2];
+            d5 += xo[*blk_ptr++ >> 2];
+            d6 += xo[*blk_ptr++ >> 2];
+            d7 += xo[*blk_ptr++ >> 2];
+        }
+        out6[0] = d2; out6[1] = d3; out6[2] = d4;
+        out6[3] = d5; out6[4] = d6; out6[5] = d7;
+#endif
+        int c0 = b * 6;
+        for (int u = 0; u < 6; u++) {
+            int32_t v = muls16((int16_t)(out6[u] >> 4), ws_q14[c0 + u]) >> 10;
+            if (relu && v < 0) v = 0;
+            yr[c0 + u] = sat16(v);
+        }
+    }
+}
+
+/*
+ * Sparse MC68000 block-6 matvec with relative skip (for dec.w2.0: 96->48 after ReLU).
+ * Eliminates move.l %a6,%a3 by storing delta skips between nonzero inputs!
  */
 static void matvec_3bit_q10_blk6(
     const int16_t *ar, int k,
@@ -302,8 +405,9 @@ static void matvec_3bit_q10_blk6(
     int16_t *yr, int relu
 ) {
     int32_t x_odd_all[KOME_EX][8];
-    int16_t nz_off[KOME_EX];
+    int16_t nz_skip[KOME_EX];
     int nz = 0;
+    int prev_end = 0;
 
     for (int j = 0; j < k; j++) {
         int32_t x1 = ar[j];
@@ -315,7 +419,8 @@ static void matvec_3bit_q10_blk6(
         int32_t *xo = x_odd_all[nz];
         xo[0] = -x7; xo[1] = -x5; xo[2] = -x3; xo[3] = -x1;
         xo[4] =  x1; xo[5] =  x3; xo[6] =  x5; xo[7] =  x7;
-        nz_off[nz] = (int16_t)(j * 6);
+        nz_skip[nz] = (int16_t)((j - prev_end) * 6);
+        prev_end = j + 1;
         nz++;
     }
 
@@ -331,11 +436,11 @@ static void matvec_3bit_q10_blk6(
     for (int b = 0; b < blocks; b++, blk_ptr += blk_stride) {
         int32_t out6[6];
 #ifdef __m68k__
+        const uint8_t *w_ptr = blk_ptr;
         const int32_t *p_xodd = &x_odd_all[0][0];
-        const int16_t *p_nz = nz_off;
+        const int16_t *p_skip = nz_skip;
         int16_t cnt = (int16_t)(nz - 1);
         int32_t idx_d = 0;
-        const uint8_t *w_ptr;
         __asm__ volatile (
             "moveq   #0,%%d2\n\t"
             "moveq   #0,%%d3\n\t"
@@ -344,38 +449,38 @@ static void matvec_3bit_q10_blk6(
             "moveq   #0,%%d6\n\t"
             "moveq   #0,%%d7\n\t"
             "1:\n\t"
-            "move.l  %5,%4\n\t"
-            "adda.w  (%1)+,%4\n\t"
-            "move.b  (%4)+,%3\n\t"
-            "add.l   0(%0,%3.w),%%d2\n\t"
-            "move.b  (%4)+,%3\n\t"
-            "add.l   0(%0,%3.w),%%d3\n\t"
-            "move.b  (%4)+,%3\n\t"
-            "add.l   0(%0,%3.w),%%d4\n\t"
-            "move.b  (%4)+,%3\n\t"
-            "add.l   0(%0,%3.w),%%d5\n\t"
-            "move.b  (%4)+,%3\n\t"
-            "add.l   0(%0,%3.w),%%d6\n\t"
-            "move.b  (%4)+,%3\n\t"
-            "add.l   0(%0,%3.w),%%d7\n\t"
-            "lea     32(%0),%0\n\t"
-            "dbra    %2,1b\n\t"
-            "movem.l %%d2-%%d7,(%6)\n\t"
-            : "+a"(p_xodd), "+a"(p_nz), "+d"(cnt), "+d"(idx_d), "=&a"(w_ptr)
-            : "a"(blk_ptr), "a"(out6)
+            "adda.w  (%2)+,%0\n\t"
+            "move.b  (%0)+,%4\n\t"
+            "add.l   0(%1,%4.w),%%d2\n\t"
+            "move.b  (%0)+,%4\n\t"
+            "add.l   0(%1,%4.w),%%d3\n\t"
+            "move.b  (%0)+,%4\n\t"
+            "add.l   0(%1,%4.w),%%d4\n\t"
+            "move.b  (%0)+,%4\n\t"
+            "add.l   0(%1,%4.w),%%d5\n\t"
+            "move.b  (%0)+,%4\n\t"
+            "add.l   0(%1,%4.w),%%d6\n\t"
+            "move.b  (%0)+,%4\n\t"
+            "add.l   0(%1,%4.w),%%d7\n\t"
+            "lea     32(%1),%1\n\t"
+            "dbra    %3,1b\n\t"
+            "movem.l %%d2-%%d7,(%5)\n\t"
+            : "+a"(w_ptr), "+a"(p_xodd), "+a"(p_skip), "+d"(cnt), "+d"(idx_d)
+            : "a"(out6)
             : "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc"
         );
 #else
         int32_t d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+        const uint8_t *wp = blk_ptr;
         for (int t = 0; t < nz; t++) {
-            const uint8_t *w6 = blk_ptr + nz_off[t];
+            wp += nz_skip[t];
             const int32_t *xo = x_odd_all[t];
-            d2 += xo[w6[0] >> 2];
-            d3 += xo[w6[1] >> 2];
-            d4 += xo[w6[2] >> 2];
-            d5 += xo[w6[3] >> 2];
-            d6 += xo[w6[4] >> 2];
-            d7 += xo[w6[5] >> 2];
+            d2 += xo[*wp++ >> 2];
+            d3 += xo[*wp++ >> 2];
+            d4 += xo[*wp++ >> 2];
+            d5 += xo[*wp++ >> 2];
+            d6 += xo[*wp++ >> 2];
+            d7 += xo[*wp++ >> 2];
         }
         out6[0] = d2; out6[1] = d3; out6[2] = d4;
         out6[3] = d5; out6[4] = d6; out6[5] = d7;
@@ -385,6 +490,82 @@ static void matvec_3bit_q10_blk6(
             int32_t v = muls16((int16_t)(out6[u] >> 4), ws_q14[c0 + u]) >> 10;
             if (relu && v < 0) v = 0;
             yr[c0 + u] = sat16(v);
+        }
+    }
+}
+
+/*
+ * Fast MC68000 block-6 4-bit output projection (48 -> 135, padded to 138 = 23*6).
+ */
+static void matvec_4bit_out_blk6(const int16_t *ar, int16_t *out_v) {
+    int32_t x_odd_all[KOME_D][16];
+    for (int j = 0; j < KOME_D; j++) {
+        int32_t x1 = ar[j];
+        int32_t x2 = x1 + x1;
+        int32_t cur = x1;
+        int32_t *xo = x_odd_all[j];
+        for (int q = 8; q < 16; q++) {
+            xo[q] = cur;
+            xo[15 - q] = -cur;
+            cur += x2;
+        }
+    }
+
+    const uint8_t *blk_ptr = W_out_blk6;
+    for (int b = 0; b < 23; b++) {
+        int32_t out6[6];
+#ifdef __m68k__
+        const int32_t *p_xodd = &x_odd_all[0][0];
+        int16_t cnt = KOME_D - 1;
+        int32_t idx_d = 0;
+        __asm__ volatile (
+            "moveq   #0,%%d2\n\t"
+            "moveq   #0,%%d3\n\t"
+            "moveq   #0,%%d4\n\t"
+            "moveq   #0,%%d5\n\t"
+            "moveq   #0,%%d6\n\t"
+            "moveq   #0,%%d7\n\t"
+            "1:\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d2\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d3\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d4\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d5\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d6\n\t"
+            "move.b  (%0)+,%3\n\t"
+            "add.l   0(%1,%3.w),%%d7\n\t"
+            "lea     64(%1),%1\n\t"
+            "dbra    %2,1b\n\t"
+            "movem.l %%d2-%%d7,(%4)\n\t"
+            : "+a"(blk_ptr), "+a"(p_xodd), "+d"(cnt), "+d"(idx_d)
+            : "a"(out6)
+            : "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc"
+        );
+#else
+        int32_t d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+        for (int j = 0; j < KOME_D; j++) {
+            const int32_t *xo = x_odd_all[j];
+            d2 += xo[*blk_ptr++ >> 2];
+            d3 += xo[*blk_ptr++ >> 2];
+            d4 += xo[*blk_ptr++ >> 2];
+            d5 += xo[*blk_ptr++ >> 2];
+            d6 += xo[*blk_ptr++ >> 2];
+            d7 += xo[*blk_ptr++ >> 2];
+        }
+        out6[0] = d2; out6[1] = d3; out6[2] = d4;
+        out6[3] = d5; out6[4] = d6; out6[5] = d7;
+#endif
+        int c0 = b * 6;
+        int lim = (c0 + 6 <= KOME_OUT) ? 6 : (KOME_OUT - c0);
+        for (int u = 0; u < lim; u++) {
+            int k = c0 + u;
+            int16_t raw = sat16(muls16((int16_t)(out6[u] >> 4), W_out_s[k]) >> 8);
+            int16_t tmp = sat16((int32_t)raw + W_outb[k]);
+            out_v[k] = sat16((muls16(tmp, W_std[k]) >> 12) + W_mean[k]);
         }
     }
 }
@@ -579,7 +760,7 @@ static int decoder_step(KomeState *st, const int16_t *in_x, int16_t *out_v) {
                 for (int j = 0; j < KOME_D; j++) sum[j] += muls16(src[j], wt[j]);
             }
             for (int j = 0; j < KOME_D; j++) y[j] = sat16(sum[j] >> 12);
-            matvec_3bit_q10_blk6(y, KOME_D, W_dec_w1_0_blk6, W_dec_w1_0_s, KOME_EX, a, 1);
+            matvec_3bit_q10_dense6(y, KOME_D, W_dec_w1_0_blk6, W_dec_w1_0_s, KOME_EX, a, 1);
             matvec_3bit_q10_blk6(a, KOME_EX, W_dec_w2_0_blk6, W_dec_w2_0_s, KOME_D, z, 0);
 
             int h_center = hp - rad;
@@ -596,11 +777,7 @@ static int decoder_step(KomeState *st, const int16_t *in_x, int16_t *out_v) {
     if (!stage_valid) return 0;
 
     rms_norm_vec_q10(cur, cur);
-    matvec_4bit_to_q12(cur, KOME_D, W_out_q, W_out_s, KOME_OUT, out_v);
-    for (int k = 0; k < KOME_OUT; k++) {
-        int16_t tmp = sat16((int32_t)out_v[k] + W_outb[k]);
-        out_v[k] = sat16((muls16(tmp, W_std[k]) >> 12) + W_mean[k]);
-    }
+    matvec_4bit_out_blk6(cur, out_v);
     return 1;
 }
 
@@ -656,10 +833,9 @@ static void fft_fixed16(int16_t *re, int16_t *im, int n, int scale_per_stage) {
         }
     }
 
-    /* Remaining stages (h >= 4) */
-    int step_lut = 512 / n;
-    for (int h = 4, st = n >> 3; h < n; h <<= 1, st >>= 1) {
-        int w_step = st * step_lut;
+    /* Remaining stages (h >= 4) using contiguous twiddle table & fast 68k asm! */
+    for (int s = 0, h = 4; h < n; s++, h <<= 1) {
+        const int16_t *tw_base = &FFT_TW[FFT_TW_OFF[s]][0];
         for (int i = 0; i < n; i += (h << 1)) {
             /* j = 0: twiddle = 1 (no multiply) */
             int16_t ra0 = re[i], ia0 = im[i], rb0 = re[i + h], ib0 = im[i + h];
@@ -670,12 +846,96 @@ static void fft_fixed16(int16_t *re, int16_t *im, int n, int scale_per_stage) {
                 re[i]     = (int16_t)(ra0 + rb0); im[i]     = (int16_t)(ia0 + ib0);
                 re[i + h] = (int16_t)(ra0 - rb0); im[i + h] = (int16_t)(ia0 - ib0);
             }
-            int idx = w_step;
+#ifdef __m68k__
+            int16_t *pa_r = re + i + 1;
+            int16_t *pa_i = im + i + 1;
+            int16_t *pb_r = re + i + h + 1;
+            int16_t *pb_i = im + i + h + 1;
+            const int16_t *tw = tw_base;
+            int16_t cnt = (int16_t)(h - 2); /* h-1 iterations */
+            if (scale_per_stage) {
+                __asm__ volatile (
+                    "1:\n\t"
+                    "move.w  (%4)+,%%d2\n\t"   /* cw */
+                    "move.w  (%4)+,%%d3\n\t"   /* sw */
+                    "move.w  (%2),%%d4\n\t"    /* rb */
+                    "move.w  (%3),%%d5\n\t"    /* ib */
+                    "move.w  %%d4,%%d6\n\t"
+                    "muls.w  %%d2,%%d6\n\t"    /* rb * cw */
+                    "move.w  %%d5,%%d7\n\t"
+                    "muls.w  %%d3,%%d7\n\t"    /* ib * sw */
+                    "sub.l   %%d7,%%d6\n\t"
+                    "add.l   %%d6,%%d6\n\t"
+                    "swap    %%d6\n\t"         /* x = (rb*cw - ib*sw) >> 15 */
+                    "muls.w  %%d3,%%d4\n\t"    /* rb * sw */
+                    "muls.w  %%d2,%%d5\n\t"    /* ib * cw */
+                    "add.l   %%d5,%%d4\n\t"
+                    "add.l   %%d4,%%d4\n\t"
+                    "swap    %%d4\n\t"         /* y = (rb*sw + ib*cw) >> 15 */
+                    "move.w  (%0),%%d2\n\t"    /* ra */
+                    "move.w  %%d2,%%d3\n\t"
+                    "add.w   %%d6,%%d2\n\t"
+                    "asr.w   #1,%%d2\n\t"
+                    "move.w  %%d2,(%0)+\n\t"
+                    "sub.w   %%d6,%%d3\n\t"
+                    "asr.w   #1,%%d3\n\t"
+                    "move.w  %%d3,(%2)+\n\t"
+                    "move.w  (%1),%%d2\n\t"    /* ia */
+                    "move.w  %%d2,%%d3\n\t"
+                    "add.w   %%d4,%%d2\n\t"
+                    "asr.w   #1,%%d2\n\t"
+                    "move.w  %%d2,(%1)+\n\t"
+                    "sub.w   %%d4,%%d3\n\t"
+                    "asr.w   #1,%%d3\n\t"
+                    "move.w  %%d3,(%3)+\n\t"
+                    "dbra    %5,1b\n\t"
+                    : "+a"(pa_r), "+a"(pa_i), "+a"(pb_r), "+a"(pb_i), "+a"(tw), "+d"(cnt)
+                    :
+                    : "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc"
+                );
+            } else {
+                __asm__ volatile (
+                    "1:\n\t"
+                    "move.w  (%4)+,%%d2\n\t"
+                    "move.w  (%4)+,%%d3\n\t"
+                    "move.w  (%2),%%d4\n\t"
+                    "move.w  (%3),%%d5\n\t"
+                    "move.w  %%d4,%%d6\n\t"
+                    "muls.w  %%d2,%%d6\n\t"
+                    "move.w  %%d5,%%d7\n\t"
+                    "muls.w  %%d3,%%d7\n\t"
+                    "sub.l   %%d7,%%d6\n\t"
+                    "add.l   %%d6,%%d6\n\t"
+                    "swap    %%d6\n\t"
+                    "muls.w  %%d3,%%d4\n\t"
+                    "muls.w  %%d2,%%d5\n\t"
+                    "add.l   %%d5,%%d4\n\t"
+                    "add.l   %%d4,%%d4\n\t"
+                    "swap    %%d4\n\t"
+                    "move.w  (%0),%%d2\n\t"
+                    "move.w  %%d2,%%d3\n\t"
+                    "add.w   %%d6,%%d2\n\t"
+                    "move.w  %%d2,(%0)+\n\t"
+                    "sub.w   %%d6,%%d3\n\t"
+                    "move.w  %%d3,(%2)+\n\t"
+                    "move.w  (%1),%%d2\n\t"
+                    "move.w  %%d2,%%d3\n\t"
+                    "add.w   %%d4,%%d2\n\t"
+                    "move.w  %%d2,(%1)+\n\t"
+                    "sub.w   %%d4,%%d3\n\t"
+                    "move.w  %%d3,(%3)+\n\t"
+                    "dbra    %5,1b\n\t"
+                    : "+a"(pa_r), "+a"(pa_i), "+a"(pb_r), "+a"(pb_i), "+a"(tw), "+d"(cnt)
+                    :
+                    : "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc"
+                );
+            }
+#else
+            const int16_t *tw = tw_base;
             for (int j = 1; j < h; j++) {
                 int a = i + j, b = a + h;
-                int16_t cw = lut_cos(idx);
-                int16_t sw = -lut_sin(idx);
-                idx = (idx + w_step) & 511;
+                int16_t cw = *tw++;
+                int16_t sw = *tw++;
                 int16_t rb = re[b], ib = im[b];
                 int16_t x = (int16_t)((muls16(rb, cw) - muls16(ib, sw)) >> 15);
                 int16_t y = (int16_t)((muls16(rb, sw) + muls16(ib, cw)) >> 15);
@@ -688,6 +948,7 @@ static void fft_fixed16(int16_t *re, int16_t *im, int n, int scale_per_stage) {
                     re[a] = (int16_t)(ra + x); im[a] = (int16_t)(ia + y);
                 }
             }
+#endif
         }
     }
 }
@@ -832,14 +1093,17 @@ static void update_frame_filters(KomeState *st) {
     cep[0] = (int16_t)(cep[0] + v_gain_avg);
     rfft_fixed16(cep, st->fft_a, st->fft_b, 512, 0);
 
+    int32_t v_peak_g = 0;
     for (int i = 0; i <= 128; i++) {
         int k = BIN_MAP_V[i];
         int32_t g_q10 = exp_q11_to_q((int32_t)st->fft_a[k] << 1, 10);
         if (g_q10 > 32767) g_q10 = 32767;
+        if (g_q10 > v_peak_g) v_peak_g = g_q10;
         int ph = (int)(muls16(st->fft_b[k], 5215) >> 16) & 511;
         st->v_filt_c[i] = (int16_t)(muls16((int16_t)g_q10, lut_cos(ph)) >> 15);
         st->v_filt_s[i] = (int16_t)(muls16((int16_t)g_q10, lut_sin(ph)) >> 15);
     }
+    st->v_active = (v_peak_g >= 8) ? 1 : 0;
 
     /* 2. Noise filter (256-pt Real FFT -> 128-pt complex FFT -> 65 bins) */
     int16_t n_gain_avg = (int16_t)(((int32_t)st->v_prev[131] + st->v_prev[132]
@@ -940,6 +1204,7 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
 
     uint32_t ph = st->phase_q24;
     uint16_t nidx = (uint16_t)((st->noise_idx + 137) & 511);
+    uint8_t v_act = st->v_active;
     uint8_t n_act = st->n_active;
 
     int16_t out_chunk[64];
@@ -954,10 +1219,10 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
         int16_t p1 = pulse_tbl[(pidx + 1) & 255];
         int16_t p_samp = (int16_t)(p0 + (muls16((int16_t)(p1 - p0), pfrac) >> 8));
 
-        /* Voiced 50% OLA (N=256, hop=128) */
+        /* Voiced 50% OLA (N=256, hop=128) - skipped on silent frames! */
         st->v_src[st->v_src_fill++] = p_samp;
         if (st->v_src_fill == 256) {
-            run_voiced_piece(st);
+            if (v_act) run_voiced_piece(st);
             memcpy(st->v_src, st->v_src + 128, 128 * sizeof(int16_t));
             st->v_src_fill = 128;
             st->v_ready = 1;
@@ -1138,7 +1403,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 (fast MC68000 v8 ASM, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 (fast MC68000 v9 FULL-ASM, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = parse_phonemes(sample, ids, pitch, MAX_TOKENS);
