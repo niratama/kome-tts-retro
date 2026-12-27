@@ -506,11 +506,11 @@ static inline int32_t sparse_dot_68k(const int16_t *x, const int8_t *sp, int cnt
         "move.b  (%1)+,%2\n\t"
         "move.b  (%1)+,%3\n\t"
         "ext.w   %3\n\t"
-        "muls.w  0(%4,%2.w),%3\n\t"
+        "muls.w  0(%5,%2.w),%3\n\t"
         "add.l   %3,%0\n\t"
-        "dbra    %5,1b\n\t"
-        : "+d" (acc), "+a" (sp), "=&d" (tmp_off), "=&d" (tmp_w)
-        : "a" (x), "d" (n)
+        "dbra    %4,1b\n\t"
+        : "+d" (acc), "+a" (sp), "=&d" (tmp_off), "=&d" (tmp_w), "+d" (n)
+        : "a" (x)
         : "cc"
     );
     return acc;
@@ -785,8 +785,8 @@ static inline int32_t dot_i16_68k(const int16_t *a, const int16_t *b, int n) {
         "muls.w  (%2)+,%3\n\t"
         "add.l   %3,%0\n\t"
         "dbra    %4,1b\n\t"
-        : "+d" (acc), "+a" (a), "+a" (b), "=&d" (tmp)
-        : "d" (cnt)
+        : "+d" (acc), "+a" (a), "+a" (b), "=&d" (tmp), "+d" (cnt)
+        :
         : "cc"
     );
     return acc;
