@@ -166,6 +166,8 @@ typedef struct {
     int16_t v_filt_s[129]; /* Q10 */
     int16_t n_filt_c[65];  /* Q10 */
     int16_t n_filt_s[65];  /* Q10 */
+    uint8_t n_active;      /* 0 = skip noise FFT/IFFT this frame */
+    uint16_t noise_idx;    /* index into LUT_GAUSS512 */
 
     /* 50% OLA voiced (256-pt FFT, hop=128, sine window: sin^2+cos^2=1.0) */
     int16_t v_src[256];
@@ -618,25 +620,34 @@ static void update_frame_filters(KomeState *st) {
         st->v_filt_s[i] = (int16_t)(muls16((int16_t)g_q10, lut_sin(ph)) >> 15);
     }
 
-    /* 2. Noise filter (256-pt cepstrum FFT -> 65 bins) */
-    memset(st->fft_a, 0, sizeof(st->fft_a) / 2);
-    memset(st->fft_b, 0, sizeof(st->fft_b) / 2);
+    /* 2. Noise filter (256-pt cepstrum FFT -> 65 bins); skip if noise floor is negligible */
+    int16_t n_gain_avg = (int16_t)(((int32_t)st->v_prev[131] + st->v_prev[132]
+                                  + st->v_prev[133] + st->v_prev[134]) >> 4);
+    int16_t n_dc_q10 = (int16_t)((muls16(st->v_prev[99], LUT_LIFT80[0]) >> 16) + n_gain_avg);
+    /* If DC log-gain < -6.0 (Q10: -6144), noise is inaudible -> skip cepstrum & waveform FFTs! */
+    if (n_dc_q10 < -6144) {
+        st->n_active = 0;
+        return;
+    }
+    memset(st->fft_a, 0, 256 * sizeof(int16_t));
+    memset(st->fft_b, 0, 256 * sizeof(int16_t));
     for (int i = 0; i < 32; i++) {
         st->fft_a[i] = (int16_t)(muls16(st->v_prev[99 + i], LUT_LIFT80[i]) >> 16);
     }
-    int16_t n_gain_avg = (int16_t)(((int32_t)st->v_prev[131] + st->v_prev[132]
-                                  + st->v_prev[133] + st->v_prev[134]) >> 4);
     st->fft_a[0] = (int16_t)(st->fft_a[0] + n_gain_avg);
     fft_fixed16(st->fft_a, st->fft_b, 256, 0);
 
+    int32_t n_peak_g = 0;
     for (int i = 0; i <= 64; i++) {
         int k = BIN_MAP_N[i];
         int32_t g_q10 = exp_q11_to_q((int32_t)st->fft_a[k] << 1, 10);
         if (g_q10 > 32767) g_q10 = 32767;
+        if (g_q10 > n_peak_g) n_peak_g = g_q10;
         int ph = (int)(muls16(st->fft_b[k], 5215) >> 16) & 511;
         st->n_filt_c[i] = (int16_t)(muls16((int16_t)g_q10, lut_cos(ph)) >> 15);
         st->n_filt_s[i] = (int16_t)(muls16((int16_t)g_q10, lut_sin(ph)) >> 15);
     }
+    st->n_active = (n_peak_g >= 24) ? 1 : 0;
 }
 
 /* 50% OLA voiced piece: analysis Hann window, synthesis direct add (COLA sum=1.0) */
@@ -705,41 +716,28 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
     int16_t sr_scale = (st->sr == 15625) ? 1074 : 1611; /* 2^24/15625=1074, 2^24/10417=1611 */
     uint32_t dph = (uint32_t)muls16(f_mid, sr_scale);
 
-    int32_t h_num = (st->sr == 15625) ? 1875000L : 1250000L;
-    int32_t h_q8 = h_num / f_mid;
-    if (h_q8 < 256) h_q8 = 256;
-    int16_t nh = (int16_t)(h_q8 >> 8);
-    int16_t frac = (int16_t)(h_q8 & 255);
-    int16_t norm_q8 = (int16_t)isqrt32(33554432UL / (uint32_t)h_q8);
+    int32_t h_num = (st->sr == 15625) ? 7324L : 4883L; /* round(0.46875 * sr) */
+    int16_t nh = (int16_t)(h_num / f_mid);
+    /* Pick closest precomputed Dirichlet pulse wavetable (zero divs.w, zero sin!) */
+    int band = 0;
+    while (band + 1 < LUT_PULSE_BANDS && LUT_PULSE_NH[band] < nh) band++;
+    const int16_t *pulse_tbl = LUT_PULSE[band];
 
-    uint16_t two_nh_p1 = (uint16_t)(2 * nh + 1);
-    uint16_t nh_p1 = (uint16_t)(nh + 1);
     uint32_t ph = st->phase_q24;
+    uint16_t nidx = (uint16_t)((st->noise_idx + 137) & 511);
+    uint8_t n_act = st->n_active;
 
     int16_t out_chunk[64];
     int out_n = 0;
 
     for (int i = 0; i < st->hop_frame; i++) {
         ph = (ph + dph) & 0x00FFFFFFUL;
-        uint16_t ph16 = (uint16_t)(ph >> 8);
-
-        /* 2*sin(th/2) in Q14 == sin(th/2) in Q15 (0..32767, NEVER overflows int16!) */
-        int16_t d_q14 = lut_sin_q16(ph16 >> 1);
-        int16_t s_q8;
-        if (d_q14 < 64) {
-            s_q8 = (int16_t)(nh << 8);
-        } else {
-            uint16_t num_ph16 = (uint16_t)mulu16((uint16_t)(ph16 >> 1), two_nh_p1);
-            int16_t num_q15 = lut_sin_q16(num_ph16);
-            /* num_q15 (Q15) / d_q14 (Q14) = Q1 -> << 7 gives Q8 (max nh*256 < 32767) */
-            s_q8 = (int16_t)(divs16((int32_t)num_q15 << 7, d_q14) - 128);
-        }
-        uint16_t c_ph16 = (uint16_t)mulu16(ph16, nh_p1);
-        int16_t cos_q15 = lut_cos_q16(c_ph16);
-        int16_t total_q8 = (int16_t)(s_q8 + (muls16(frac, cos_q15) >> 15));
-        /* total_q8 (Q8) * norm_q8 (Q8) >> 4 = Q12 */
-        int16_t p_samp = sat16(muls16(total_q8, norm_q8) >> 4);
-        int16_t n_samp = fast_gauss_q12(&st->rng_state);
+        /* Single table lookup with linear interpolation (1 muls16, ZERO divs.w!) */
+        int pidx = (int)(ph >> 16);
+        int16_t pfrac = (int16_t)((ph >> 8) & 255);
+        int16_t p0 = pulse_tbl[pidx];
+        int16_t p1 = pulse_tbl[(pidx + 1) & 255];
+        int16_t p_samp = (int16_t)(p0 + (muls16((int16_t)(p1 - p0), pfrac) >> 8));
 
         /* Voiced 50% OLA (N=256, hop=128) */
         st->v_src[st->v_src_fill++] = p_samp;
@@ -750,10 +748,11 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
             st->v_ready = 1;
         }
 
-        /* Noise 50% OLA (N=128, hop=64) */
-        st->n_src[st->n_src_fill++] = n_samp;
+        /* Noise 50% OLA (N=128, hop=64) - skipped completely on quiet/voiced frames! */
+        st->n_src[st->n_src_fill++] = LUT_GAUSS512[nidx];
+        nidx = (uint16_t)((nidx + 1) & 511);
         if (st->n_src_fill == 128) {
-            run_noise_piece(st);
+            if (n_act) run_noise_piece(st);
             memcpy(st->n_src, st->n_src + 64, 64 * sizeof(int16_t));
             st->n_src_fill = 64;
             st->n_ready = 1;
@@ -777,6 +776,7 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
         }
     }
     st->phase_q24 = ph;
+    st->noise_idx = nidx;
     if (out_n > 0) adpcm_push_pcm16(&g_adpcm, out_chunk, out_n);
     memcpy(st->v_prev, st->v_curr, sizeof(st->v_prev));
 }
@@ -882,7 +882,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 (fast MC68000 v5, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 (fast MC68000 v6, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = parse_phonemes(sample, ids, pitch, MAX_TOKENS);
