@@ -1386,6 +1386,21 @@ static int has_sjis_bytes(const char *s) {
     return 0;
 }
 
+static void print_help(void) {
+    printf("kome-tts for X68000 (v11: 15.8KB neural TTS + SJIS mame-yomi G2P)\n");
+    printf("Usage: kome68k.x [options] [text|phonemes]\n");
+    printf("Options:\n");
+    printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
+    printf("  -10k      Output 10.417 kHz ADPCM (faster, smaller)\n");
+    printf("  -long     Play built-in long demo phrase\n");
+    printf("  -help     Show this help message\n");
+    printf("Examples:\n");
+    printf("  kome68k.x\n");
+    printf("  kome68k.x <SJIS Japanese text>\n");
+    printf("  kome68k.x -10k <SJIS Japanese text>\n");
+    printf("  kome68k.x \"h/1 a/1 sh/2 i/2\"\n");
+}
+
 int main(int argc, char **argv) {
     const char *sample_short = "h/1 a/1 j/2 i/2 m/2 e/2 m/3 a/3 sh/1 I/1 t/1 e/1";
     const char *sample_long =
@@ -1400,9 +1415,16 @@ int main(int argc, char **argv) {
     int adpcm_mode = 0x0403; /* 15.625 kHz L+R */
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-10k") == 0) {
+        if (strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "-h") == 0 ||
+            strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-?") == 0) {
+            print_help();
+            return 0;
+        } else if (strcmp(argv[i], "-10k") == 0) {
             sr = 10417;
             adpcm_mode = 0x0303; /* 10.417 kHz L+R */
+        } else if (strcmp(argv[i], "-15k") == 0) {
+            sr = 15625;
+            adpcm_mode = 0x0403; /* 15.625 kHz L+R */
         } else if (strcmp(argv[i], "-long") == 0) {
             sample = sample_long;
         } else {
@@ -1411,7 +1433,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 (v10 SJIS-G2P + FULL-ASM, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 (v11 SJIS-G2P-ASM + FULL-ASM, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = 0;
