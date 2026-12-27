@@ -1,7 +1,11 @@
 toolchains/
+__pycache__/
+*.pyc
 *.o
 *.elf
 *.exe
 *.wav
 *.pcm
 _dbg*
+/kome68k.x
+/awa68k.x
