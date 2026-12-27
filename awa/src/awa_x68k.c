@@ -14,6 +14,7 @@
 #include "../../src/lut_fixed.h"
 #include "awa_model_fixed.h"
 #include "awa_model_x68k.h"
+#include "awa_g2p_sjis.h"
 
 #define AWA_VOCAB      56
 #define AWA_N_PROS     16
@@ -287,55 +288,6 @@ static int moras_of(const uint32_t *s, int len, Mora *out, int max_out) {
     return n;
 }
 
-static int is_valid_utf8_jp(const char *s) {
-    const uint8_t *p = (const uint8_t *)s;
-    int has_mb = 0;
-    while (*p) {
-        if (*p < 0x80) { p++; continue; }
-        if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
-            has_mb = 1; p += 3;
-        } else return 0;
-    }
-    return has_mb;
-}
-
-static int decode_to_cp(const char *s, uint32_t *out, int max_out) {
-    const uint8_t *p = (const uint8_t *)s;
-    int n = 0;
-    if (is_valid_utf8_jp(s)) {
-        while (*p && n < max_out) {
-            uint32_t c = *p;
-            if (c < 0x80) { out[n++] = c; p++; }
-            else if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
-                out[n++] = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-                p += 3;
-            } else p++;
-        }
-        return n;
-    }
-    while (*p && n < max_out) {
-        uint8_t b0 = *p++;
-        if (b0 < 0x80) {
-            out[n++] = b0;
-        } else if ((b0 >= 0x81 && b0 <= 0x9F) || (b0 >= 0xE0 && b0 <= 0xFC)) {
-            uint8_t b1 = *p;
-            if (!b1) break;
-            p++;
-            uint16_t sj = (uint16_t)((b0 << 8) | b1);
-            if (sj >= 0x829F && sj <= 0x82F1) out[n++] = 0x3041 + (sj - 0x829F);
-            else if (sj >= 0x8340 && sj <= 0x837E) out[n++] = 0x30A1 + (sj - 0x8340);
-            else if (sj >= 0x8380 && sj <= 0x8396) out[n++] = 0x30A1 + (sj - 0x8341);
-            else if (sj == 0x815B) out[n++] = 0x30FC;
-            else if (sj == 0x8141) out[n++] = 0x3001;
-            else if (sj == 0x8142) out[n++] = 0x3002;
-            else if (sj == 0x8140) out[n++] = 0x3000;
-            else if (sj == 0x8148) out[n++] = 0xFF1F;
-            else if (sj == 0x8149) out[n++] = 0xFF01;
-        }
-    }
-    return n;
-}
-
 static int text_to_ids_pit(const char *input, uint8_t *ids, uint8_t *pit, int max_toks) {
     static uint32_t raw[MAX_CHARS];
     static uint32_t ph_buf[MAX_CHARS];
@@ -343,7 +295,7 @@ static int text_to_ids_pit(const char *input, uint8_t *ids, uint8_t *pit, int ma
     static Mora moras[MAX_TOKS];
     static uint8_t high[MAX_TOKS], brk[MAX_TOKS], falls_end[MAX_TOKS];
 
-    int raw_n = decode_to_cp(input, raw, MAX_CHARS);
+    int raw_n = awa_g2p_convert_cp(input, raw, MAX_CHARS);
     int fin = 0, i;
     for (i = raw_n - 1; i >= 0; i--) {
         uint32_t c = raw[i];
@@ -860,15 +812,20 @@ static void compute_minphase_from_z(const int16_t *z, int ch, const int16_t *cb_
 }
 
 #ifdef __m68k__
-static int g_dec_cs = 0, g_voc_cs = 0;
+static int g_g2p_cs = 0, g_dec_cs = 0, g_voc_cs = 0;
 #endif
 
 static int synthesize_awa_x68k(const char *text, int out_sr) {
+#ifdef __m68k__
+    struct iocs_time tg0 = _iocs_ontime();
+#endif
     int L = text_to_ids_pit(text, g_ids, g_pit, MAX_TOKS);
     if (L <= 0) return 0;
 
 #ifdef __m68k__
     struct iocs_time td0 = _iocs_ontime();
+    g_g2p_cs = td0.sec - tg0.sec;
+    if (g_g2p_cs < 0) g_g2p_cs += 8640000;
 #endif
     compute_prosody_q12(g_ids, g_pit, L, g_pros);
 
@@ -1143,15 +1100,16 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("awa-tts for X68000 (awa-v3 FULL-ASM + Real-FFT + Direct-Cep, %d Hz ADPCM)\n", sr);
+    printf("awa-tts for X68000 (awa-v4 SJIS-G2P + FULL-ASM + Real-FFT, %d Hz ADPCM)\n", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
     synthesize_awa_x68k(text, sr);
     struct iocs_time t1 = _iocs_ontime();
     int elapsed_cs = t1.sec - t0.sec;
     if (elapsed_cs < 0) elapsed_cs += 8640000;
-    printf("Synthesis time: %d.%02d sec (dec: %d.%02ds, voc: %d.%02ds)\n",
+    printf("Synthesis time: %d.%02d sec (g2p: %d.%02ds, dec: %d.%02ds, voc: %d.%02ds)\n",
            elapsed_cs / 100, elapsed_cs % 100,
+           g_g2p_cs / 100, g_g2p_cs % 100,
            g_dec_cs / 100, g_dec_cs % 100,
            g_voc_cs / 100, g_voc_cs % 100);
     printf("Playing ADPCM (%d Hz)...\n", sr);
