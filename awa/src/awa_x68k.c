@@ -473,6 +473,29 @@ static void compute_prosody_q12(const uint8_t *ids, const uint8_t *pit, int L, i
     }
 }
 
+static inline int16_t inv_rms_q12_68k(uint32_t rms_q8) {
+    if (rms_q8 <= 32) return 32767;
+#ifdef __m68k__
+    /* 1048576 / rms_q8: since rms_q8 > 32, quotient < 32768, fits in 16-bit DIVU.W! */
+    uint32_t q = 1048576UL;
+    uint16_t d = (uint16_t)rms_q8;
+    __asm__ ("divu.w %1,%0" : "+d" (q) : "dm" (d) : "cc");
+    return (int16_t)(uint16_t)q;
+#else
+    return (int16_t)(1048576UL / rms_q8);
+#endif
+}
+
+static inline int16_t mul_q15_68k(int16_t a, int16_t b) {
+#ifdef __m68k__
+    int32_t t = (int32_t)a * (int32_t)b;
+    __asm__ ("add.l %0,%0\n\tswap %0" : "+d" (t) : : "cc");
+    return (int16_t)t;
+#else
+    return (int16_t)(((int32_t)a * (int32_t)b) >> 15);
+#endif
+}
+
 static void rms_norm_q10(int16_t *x, int T, int D) {
     int t, d;
     for (t = 0; t < T; t++) {
@@ -483,8 +506,7 @@ static void rms_norm_q10(int16_t *x, int T, int D) {
             s += (uint32_t)((int32_t)q * (int32_t)q);
         }
         uint32_t rms_q8 = isqrt32(s / (uint32_t)D);
-        if (rms_q8 < 1) rms_q8 = 1;
-        int16_t inv_q12 = (int16_t)(1048576UL / rms_q8);
+        int16_t inv_q12 = inv_rms_q12_68k(rms_q8);
         for (d = 0; d < D; d++) {
             v[d] = sat16(((int32_t)v[d] * (int32_t)inv_q12) >> 12);
         }
@@ -543,8 +565,7 @@ static void run_stack_q10(int16_t *h, int T, int D, int H, int ksz, int loop_off
             uint32_t s = 0;
             for (d = 0; d < D; d++) { int16_t q = ht[d] >> 2; s += (uint32_t)((int32_t)q * (int32_t)q); }
             uint32_t rms_q8 = isqrt32(s / (uint32_t)D);
-            if (rms_q8 < 1) rms_q8 = 1;
-            int16_t inv_q12 = (int16_t)(1048576UL / rms_q8);
+            int16_t inv_q12 = inv_rms_q12_68k(rms_q8);
             int16_t *rt = g_r + t * D;
             for (d = 0; d < D; d++) {
                 int16_t rn = (int16_t)(((int32_t)ht[d] * (int32_t)inv_q12) >> 12);
@@ -666,22 +687,88 @@ static void fft_i16_ex(int16_t *re, int16_t *im, int n, int inv, uint16_t scale_
             continue;
         }
         int step512 = 512 / len;
-        for (i = 0; i < n; i += len) {
-            int idx = 0;
+        int idx = 0;
+        if (do_sh) {
             for (j = 0; j < half; j++, idx += step512) {
                 int16_t wr = LUT_SIN512[(idx + 128) & 511];
                 int16_t wi = inv ? LUT_SIN512[idx & 511] : (int16_t)(-LUT_SIN512[idx & 511]);
-                int u = i + j, v = u + half;
-                int16_t rv = re[v], iv = im[v];
-                int16_t tr = cmul_r_q15(rv, iv, wr, wi);
-                int16_t ti = cmul_i_q15(rv, iv, wr, wi);
-                int32_t ur = re[u], ui = im[u];
-                if (do_sh) {
-                    re[v] = (int16_t)((ur - tr) >> 1); im[v] = (int16_t)((ui - ti) >> 1);
-                    re[u] = (int16_t)((ur + tr) >> 1); im[u] = (int16_t)((ui + ti) >> 1);
-                } else {
-                    re[v] = sat16(ur - tr); im[v] = sat16(ui - ti);
-                    re[u] = sat16(ur + tr); im[u] = sat16(ui + ti);
+                int16_t *pu_r = re + j, *pu_i = im + j;
+                int16_t *pv_r = pu_r + half, *pv_i = pu_i + half;
+                int cnt = n / len;
+#ifdef __m68k__
+                int16_t stride_b = (int16_t)(len << 1);
+                int16_t db = (int16_t)(cnt - 1);
+                int32_t t1, t2;
+                int16_t ur, ui;
+                __asm__ __volatile__ (
+                    "1:\n\t"
+                    "move.w  (%2),%5\n\t"
+                    "move.w  (%3),%6\n\t"
+                    "move.w  %5,%7\n\t"
+                    "move.w  %6,%8\n\t"
+                    "muls.w  %9,%5\n\t"
+                    "muls.w  %10,%6\n\t"
+                    "sub.l   %6,%5\n\t"
+                    "add.l   %5,%5\n\t"
+                    "swap    %5\n\t"
+                    "muls.w  %10,%7\n\t"
+                    "muls.w  %9,%8\n\t"
+                    "add.l   %8,%7\n\t"
+                    "add.l   %7,%7\n\t"
+                    "swap    %7\n\t"
+                    "move.w  (%0),%8\n\t"
+                    "move.w  %8,%6\n\t"
+                    "sub.w   %5,%6\n\t"
+                    "asr.w   #1,%6\n\t"
+                    "move.w  %6,(%2)\n\t"
+                    "add.w   %5,%8\n\t"
+                    "asr.w   #1,%8\n\t"
+                    "move.w  %8,(%0)\n\t"
+                    "move.w  (%1),%8\n\t"
+                    "move.w  %8,%6\n\t"
+                    "sub.w   %7,%6\n\t"
+                    "asr.w   #1,%6\n\t"
+                    "move.w  %6,(%3)\n\t"
+                    "add.w   %7,%8\n\t"
+                    "asr.w   #1,%8\n\t"
+                    "move.w  %8,(%1)\n\t"
+                    "adda.w  %11,%0\n\t"
+                    "adda.w  %11,%1\n\t"
+                    "adda.w  %11,%2\n\t"
+                    "adda.w  %11,%3\n\t"
+                    "dbra    %4,1b\n\t"
+                    : "+a" (pu_r), "+a" (pu_i), "+a" (pv_r), "+a" (pv_i), "+d" (db),
+                      "=&d" (t1), "=&d" (t2), "=&d" (ur), "=&d" (ui)
+                    : "d" (wr), "d" (wi), "d" (stride_b)
+                    : "cc", "memory"
+                );
+#else
+                for (i = 0; i < cnt; i++) {
+                    int16_t rv = *pv_r, iv = *pv_i;
+                    int16_t tr = cmul_r_q15(rv, iv, wr, wi);
+                    int16_t ti = cmul_i_q15(rv, iv, wr, wi);
+                    int32_t ur = *pu_r, ui = *pu_i;
+                    *pv_r = (int16_t)((ur - tr) >> 1); *pv_i = (int16_t)((ui - ti) >> 1);
+                    *pu_r = (int16_t)((ur + tr) >> 1); *pu_i = (int16_t)((ui + ti) >> 1);
+                    pu_r += len; pu_i += len; pv_r += len; pv_i += len;
+                }
+#endif
+            }
+        } else {
+            for (j = 0; j < half; j++, idx += step512) {
+                int16_t wr = LUT_SIN512[(idx + 128) & 511];
+                int16_t wi = inv ? LUT_SIN512[idx & 511] : (int16_t)(-LUT_SIN512[idx & 511]);
+                int16_t *pu_r = re + j, *pu_i = im + j;
+                int16_t *pv_r = pu_r + half, *pv_i = pu_i + half;
+                int cnt = n / len;
+                for (i = 0; i < cnt; i++) {
+                    int16_t rv = *pv_r, iv = *pv_i;
+                    int16_t tr = cmul_r_q15(rv, iv, wr, wi);
+                    int16_t ti = cmul_i_q15(rv, iv, wr, wi);
+                    int32_t ur = *pu_r, ui = *pu_i;
+                    *pv_r = sat16(ur - tr); *pv_i = sat16(ui - ti);
+                    *pu_r = sat16(ur + tr); *pu_i = sat16(ui + ti);
+                    pu_r += len; pu_i += len; pv_r += len; pv_i += len;
                 }
             }
         }
@@ -816,19 +903,18 @@ static inline uint32_t exp_q12_to_q16_fast(int32_t x_q12) {
     }
 }
 
-/* Direct Mel-DCT -> minphase filter H_r, H_i (Q12) at 15.625 kHz (N=256 harmonic / N=128 noise) */
-static void compute_minphase_from_z(const int16_t *z, int ch, const int16_t *cb_q13, int cb_len,
-                                    int n_fft, int add_gphase, int16_t *hr_q12, int16_t *hi_q12) {
+/* Fused hd(22) -> minphase filter H_r, H_i (Q12) at 15.625 kHz (eliminates zh/zn matmul!) */
+static void compute_minphase_from_hd(const int16_t *hdt, const int16_t *wcep_q13, const int16_t *cmean_q10,
+                                     int cb_len, int n_fft, int add_gphase, int16_t *hr_q12, int16_t *hi_q12) {
     static int16_t cep[256];
     static int16_t cr[129], ci[129];
     int h = n_fft >> 1, q, k, i;
     memset(cep, 0, (size_t)n_fft * sizeof(int16_t));
     for (q = 0; q < cb_len; q++) {
-        int32_t acc = dot_i16_68k(z, cb_q13 + q * ch, ch);
-        cep[q] = sat16(acc >> 13); /* Q10 * Q13 >> 13 = Q10 */
+        int32_t acc = dot_i16_68k(hdt, wcep_q13 + q * AWA_D, AWA_D);
+        cep[q] = sat16((acc >> 13) + cmean_q10[q]); /* Q10 * Q13 >> 13 = Q10 */
     }
     if (add_gphase) {
-        /* 11 taps at 15.625 kHz matches 16 taps at 24 kHz (~0.70 ms glottal phase dispersion) */
         for (i = 0; i < 11; i++) {
             int16_t gp = AWA_GPHASE_Q12[i] >> 2;
             cep[1 + i] -= gp;
@@ -844,8 +930,8 @@ static void compute_minphase_from_z(const int16_t *z, int ch, const int16_t *cb_
         int16_t sn = (k == 0 || k == h) ? 0 : LUT_SIN512[idx & 511];
         int32_t g_q12 = (int32_t)(g_q16 >> 4);
         if (g_q12 > 32767) g_q12 = 32767;
-        hr_q12[k] = sat16((g_q12 * (int32_t)cs) >> 15);
-        hi_q12[k] = sat16((g_q12 * (int32_t)sn) >> 15);
+        hr_q12[k] = mul_q15_68k((int16_t)g_q12, cs);
+        hi_q12[k] = mul_q15_68k((int16_t)g_q12, sn);
     }
 }
 
@@ -1024,18 +1110,6 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
             last_t = t;
             const int16_t *hdt = g_hd + t * AWA_D;
 
-            int16_t zh[AWA_CH], zn[AWA_CN];
-            for (k = 0; k < AWA_CH; k++) {
-                int32_t s = 0;
-                for (d = 0; d < AWA_D; d++) s += (int32_t)hdt[d] * (int32_t)AWA_OUT_V_Q12[d * AWA_CH + k];
-                zh[k] = sat16((s >> 12) + AWA_MCEP_MEAN_Q10[k]);
-            }
-            for (k = 0; k < AWA_CN; k++) {
-                int32_t s = 0;
-                for (d = 0; d < AWA_D; d++) s += (int32_t)hdt[d] * (int32_t)AWA_OUT_N_Q12[d * AWA_CN + k];
-                zn[k] = sat16((s >> 12) + AWA_MCEP_MEAN_Q10[AWA_CH + k]);
-            }
-
             uint32_t ex_f0 = exp_q12_to_q16_fast(g_f0[t]);
             uint32_t hz_q8 = (ex_f0 >> 8) * 200UL;
             if (hz_q8 < (50UL << 8)) hz_q8 = 50UL << 8;
@@ -1047,13 +1121,15 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
             while (ti < LUT_PULSE_BANDS - 1 && h_int > ((int)LUT_PULSE_NH[ti] + (int)LUT_PULSE_NH[ti + 1]) / 2) ti++;
             ptbl = LUT_PULSE[ti];
 
-            harm_active = (zh[0] > -11776);
+            int16_t zh0 = sat16((dot_i16_68k(hdt, AWA_OUT_V0_Q12, AWA_D) >> 12) + AWA_MCEP_MEAN_Q10[0]);
+            harm_active = (zh0 > -11776);
             if (harm_active) {
-                compute_minphase_from_z(zh, AWA_CH, AWA_CBH15_Q13, AWA_CBH15_LEN, 256, 1, hr_h, hi_h);
+                compute_minphase_from_hd(hdt, AWA_WCEP_H_Q13, AWA_CMEAN_H_Q10, AWA_CBH15_LEN, 256, 1, hr_h, hi_h);
             }
-            noise_active = (zn[0] > -11264);
+            int16_t zn0 = sat16((dot_i16_68k(hdt, AWA_OUT_N0_Q12, AWA_D) >> 12) + AWA_MCEP_MEAN_Q10[AWA_CH]);
+            noise_active = (zn0 > -11264);
             if (noise_active) {
-                compute_minphase_from_z(zn, AWA_CN, AWA_CBN15_Q13, AWA_CBN15_LEN, 128, 0, hr_n, hi_n);
+                compute_minphase_from_hd(hdt, AWA_WCEP_N_Q13, AWA_CMEAN_N_Q10, AWA_CBN15_LEN, 128, 0, hr_n, hi_n);
             }
         }
 
@@ -1071,7 +1147,7 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
         for (i = 0; i < 128; i++) out_buf[i] = ola_h[i];
         if (harm_active) {
             for (i = 0; i < 256; i++) {
-                win_buf[i] = (int16_t)(((int32_t)pulse_ring[i] * (int32_t)g_sinw256[i]) >> 15);
+                win_buf[i] = mul_q15_68k(pulse_ring[i], g_sinw256[i]);
             }
             /* rfft256: 3 shifts in 128-pt FFT (0x0007) + 1 in unpack = >>4 (/16) */
             rfft_i16(win_buf, 256, sp_r, sp_i, 0x0007u);
@@ -1083,8 +1159,8 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
             /* irfft256: 3 shifts in 128-pt IFFT (0x0070) + 1 in pack = >>4 (/16), net /256 */
             irfft_i16(sp_r, sp_i, 256, win_buf, 0x0070u);
             for (i = 0; i < 128; i++) {
-                out_buf[i] += ((int32_t)win_buf[i] * (int32_t)g_sinw256[i]) >> 15;
-                ola_h[i] = (int16_t)(((int32_t)win_buf[128 + i] * (int32_t)g_sinw256[128 + i]) >> 15);
+                out_buf[i] += mul_q15_68k(win_buf[i], g_sinw256[i]);
+                ola_h[i] = mul_q15_68k(win_buf[128 + i], g_sinw256[128 + i]);
             }
         } else {
             memset(ola_h, 0, sizeof(ola_h));
@@ -1102,7 +1178,7 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
             for (i = 0; i < 64; i++) out_buf[base + i] += ola_n[i];
             if (noise_active) {
                 for (i = 0; i < 128; i++) {
-                    win_buf[i] = (int16_t)(((int32_t)noise_ring[i] * (int32_t)g_sinw128[i]) >> 15);
+                    win_buf[i] = mul_q15_68k(noise_ring[i], g_sinw128[i]);
                 }
                 /* rfft128: 3 shifts in 64-pt FFT (0x0007) + 1 in unpack = >>4 (/16) */
                 rfft_i16(win_buf, 128, sp_r, sp_i, 0x0007u);
@@ -1114,8 +1190,8 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
                 /* irfft128: 2 shifts in 64-pt IFFT (0x0030) + 1 in pack = >>3 (/8), net /128 */
                 irfft_i16(sp_r, sp_i, 128, win_buf, 0x0030u);
                 for (i = 0; i < 64; i++) {
-                    out_buf[base + i] += ((int32_t)win_buf[i] * (int32_t)g_sinw128[i]) >> 15;
-                    ola_n[i] = (int16_t)(((int32_t)win_buf[64 + i] * (int32_t)g_sinw128[64 + i]) >> 15);
+                    out_buf[base + i] += mul_q15_68k(win_buf[i], g_sinw128[i]);
+                    ola_n[i] = mul_q15_68k(win_buf[64 + i], g_sinw128[64 + i]);
                 }
             } else {
                 memset(ola_n, 0, sizeof(ola_n));
@@ -1158,7 +1234,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("awa-tts for X68000 (awa-v8: 2KB neural TTS + switchable SJIS G2P)\n");
+    printf("awa-tts for X68000 (awa-v9: 2KB neural TTS + switchable SJIS G2P)\n");
     printf("Usage: awa68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -awa      Use awa-g2p G2P (1,200 kanji + alnum, ultra-fast, default)\n");
@@ -1199,7 +1275,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("awa-tts for X68000 (awa-v8 %s + 15kHz 256pt, %d Hz ADPCM)\n",
+    printf("awa-tts for X68000 (awa-v9 %s + FUSED-ASM, %d Hz ADPCM)\n",
            use_yomi ? "mame-yomi" : "awa-g2p", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
