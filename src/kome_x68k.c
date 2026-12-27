@@ -723,20 +723,22 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
         ph = (ph + dph) & 0x00FFFFFFUL;
         uint16_t ph16 = (uint16_t)(ph >> 8);
 
-        /* Exact phase wrap + MULU.W (zero __mulsi3, zero drift!) */
-        int16_t d_q15 = (int16_t)(lut_sin_q16(ph16 >> 1) << 1);
-        int32_t s_q12;
-        if (d_q15 > -96 && d_q15 < 96) {
-            s_q12 = (int32_t)nh << 12;
+        /* 2*sin(th/2) in Q14 == sin(th/2) in Q15 (0..32767, NEVER overflows int16!) */
+        int16_t d_q14 = lut_sin_q16(ph16 >> 1);
+        int16_t s_q8;
+        if (d_q14 < 64) {
+            s_q8 = (int16_t)(nh << 8);
         } else {
             uint16_t num_ph16 = (uint16_t)mulu16((uint16_t)(ph16 >> 1), two_nh_p1);
             int16_t num_q15 = lut_sin_q16(num_ph16);
-            s_q12 = (int32_t)divs16((int32_t)num_q15 << 12, d_q15) - 2048;
+            /* num_q15 (Q15) / d_q14 (Q14) = Q1 -> << 7 gives Q8 (max nh*256 < 32767) */
+            s_q8 = (int16_t)(divs16((int32_t)num_q15 << 7, d_q14) - 128);
         }
         uint16_t c_ph16 = (uint16_t)mulu16(ph16, nh_p1);
         int16_t cos_q15 = lut_cos_q16(c_ph16);
-        int32_t total_q12 = s_q12 + (muls16(frac, cos_q15) >> 11);
-        int16_t p_samp = sat16(muls16(sat16(total_q12), norm_q8) >> 8);
+        int16_t total_q8 = (int16_t)(s_q8 + (muls16(frac, cos_q15) >> 15));
+        /* total_q8 (Q8) * norm_q8 (Q8) >> 4 = Q12 */
+        int16_t p_samp = sat16(muls16(total_q8, norm_q8) >> 4);
         int16_t n_samp = fast_gauss_q12(&st->rng_state);
 
         /* Voiced 50% OLA (N=256, hop=128) */
@@ -761,7 +763,7 @@ static void vocoder_push_frame(KomeState *st, const int16_t *v_next) {
         int n_pos = st->n_src_fill - 64;  /* 0..63 */
         if (st->v_ready && st->n_ready && v_pos >= 0 && n_pos >= 0) {
             int32_t sum = st->v_ola[v_pos] + st->n_ola[n_pos];
-            out_chunk[out_n++] = sat16(sum * 3);
+            out_chunk[out_n++] = sat16(sum * 5);
             if (out_n == 64) { adpcm_push_pcm16(&g_adpcm, out_chunk, out_n); out_n = 0; }
         }
 
@@ -880,7 +882,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 (fast MC68000 v4, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 (fast MC68000 v5, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = parse_phonemes(sample, ids, pitch, MAX_TOKENS);
