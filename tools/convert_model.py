@@ -186,7 +186,7 @@ def write_x68k_block6_header(raw_quant, meta, out_path):
         f.write("/* Auto-generated block-6 offset weights for MC68000 asm matvec */\n")
         f.write("#ifndef MODEL_X68K_W_H\n#define MODEL_X68K_W_H\n\n")
         f.write("#include <stdint.h>\n\n")
-        for name in ["dec.w1.0", "dec.w2.0", "out"]:
+        for name in ["enc.w1.0", "enc.w2.0", "dec.w1.0", "dec.w2.0", "out"]:
             k, m = meta[name]["shape"]
             m_pad = ((m + 5) // 6) * 6
             q = raw_quant[name]["q"]

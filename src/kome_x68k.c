@@ -571,41 +571,6 @@ static void matvec_4bit_out_blk6(const int16_t *ar, int16_t *out_v) {
     }
 }
 
-static void matvec_3bit_q10(
-    const int16_t *ar, int k,
-    const uint8_t *wq, const int16_t *ws_q14, int m,
-    int16_t *yr, int relu
-) {
-    int32_t acc[KOME_EX];
-    int32_t x_odd[8];
-    memset(acc, 0, (size_t)m * sizeof(int32_t));
-    const uint8_t *wp = wq;
-    int half_m = m >> 1;
-
-    for (int j = 0; j < k; j++) {
-        int32_t x1 = ar[j];
-        if (x1 == 0) { wp += half_m; continue; }
-        int32_t x2 = x1 + x1;
-        int32_t x3 = x2 + x1;
-        int32_t x5 = x3 + x2;
-        int32_t x7 = x5 + x2;
-        x_odd[0] = -x7; x_odd[1] = -x5; x_odd[2] = -x3; x_odd[3] = -x1;
-        x_odd[4] =  x1; x_odd[5] =  x3; x_odd[6] =  x5; x_odd[7] =  x7;
-
-        int32_t *ap = acc;
-        for (int c = 0; c < half_m; c++) {
-            uint8_t byte = *wp++;
-            *ap++ += x_odd[byte & 7];
-            *ap++ += x_odd[byte >> 4];
-        }
-    }
-    for (int c = 0; c < m; c++) {
-        int32_t v = muls16((int16_t)(acc[c] >> 4), ws_q14[c]) >> 10;
-        if (relu && v < 0) v = 0;
-        yr[c] = sat16(v);
-    }
-}
-
 static void matvec_4bit_to_q12(
     const int16_t *ar, int k,
     const uint8_t *wq, const int16_t *ws_q14, int m,
@@ -685,8 +650,8 @@ static void run_encoder(KomeState *st, const int *ids, const int *pitch, int n_t
                 for (int j = 0; j < KOME_D; j++) sum[j] += muls16(src[j], wt[j]);
             }
             for (int j = 0; j < KOME_D; j++) y[j] = sat16(sum[j] >> 12);
-            matvec_3bit_q10(y, KOME_D, W_enc_w1_0_q, W_enc_w1_0_s, KOME_EX, a, 1);
-            matvec_3bit_q10(a, KOME_EX, W_enc_w2_0_q, W_enc_w2_0_s, KOME_D, z, 0);
+            matvec_3bit_q10_dense6(y, KOME_D, W_enc_w1_0_blk6, W_enc_w1_0_s, KOME_EX, a, 1);
+            matvec_3bit_q10_blk6(a, KOME_EX, W_enc_w2_0_blk6, W_enc_w2_0_s, KOME_D, z, 0);
             for (int j = 0; j < KOME_D; j++) st->enc_out[i][j] = sat16((int32_t)st->enc_out[i][j] + z[j]);
         }
     }
@@ -1387,7 +1352,7 @@ static int has_sjis_bytes(const char *s) {
 }
 
 static void print_help(void) {
-    printf("kome-tts for X68000 v1.2.0 (15.8KB neural TTS + external YOMI.DAT G2P)\n");
+    printf("kome-tts for X68000 v1.2.1 (15.8KB neural TTS + external YOMI.DAT G2P)\n");
     printf("Usage: kome68k.x [options] [text|phonemes]\n");
     printf("Options:\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
@@ -1433,7 +1398,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 v1.2.0 (SJIS-G2P + FULL-ASM, %d Hz ADPCM)\n", sr);
+    printf("kome-tts for X68000 v1.2.1 (SJIS-G2P + FULL-ASM, %d Hz ADPCM)\n", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = 0;
