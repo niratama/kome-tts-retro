@@ -16,6 +16,7 @@
 #include "awa_model_x68k.h"
 #include "awa_model_754b.h"
 #include "awa_g2p_sjis.h"
+#include "../../src/dic_g2p_sjis.h"
 #include "../../src/yomi_sjis.h"
 
 #define AWA_VOCAB      56
@@ -297,7 +298,14 @@ static int text_to_ids_pit(const char *input, uint8_t *ids, uint8_t *pit, int ma
     static Mora moras[MAX_TOKS];
     static uint8_t high[MAX_TOKS], brk[MAX_TOKS], falls_end[MAX_TOKS];
 
-    int raw_n = awa_g2p_convert_cp(input, raw, MAX_CHARS);
+    static char dic_sjis[1024];
+    int raw_n;
+    if (g_dic.loaded) {
+        int rep = dic_preprocess_sjis(input, dic_sjis, (int)sizeof(dic_sjis));
+        raw_n = awa_g2p_convert_cp_ex(dic_sjis, raw, MAX_CHARS, rep > 0);
+    } else {
+        raw_n = awa_g2p_convert_cp_ex(input, raw, MAX_CHARS, 0);
+    }
     int fin = 0, i;
     for (i = raw_n - 1; i >= 0; i--) {
         uint32_t c = raw[i];
@@ -1680,14 +1688,14 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("awa-tts for X68000 v1.3.1 (2KB / 754B neural TTS + Zero-FFT-ASM & HQ-FFT)\n");
+    printf("awa-tts for X68000 v1.3.2 (2KB / 754B neural TTS + Zero-FFT-ASM & DIC.DAT)\n");
     printf("Usage: awa68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -2kb      Use 2 KB K2FN model (default, highest quality)\n");
     printf("  -754b     Use 754 B A5V2 model (ultra-fast decoder, ~3x lighter!)\n");
     printf("  -hq       Use HQ 15.625 kHz Real-FFT vocoder (default)\n");
     printf("  -fast     Use Zero-FFT wavetable + Biquad vocoder (5-6x faster voc!)\n");
-    printf("  -awa      Use awa-g2p G2P (1,200 kanji + alnum, ultra-fast, default)\n");
+    printf("  -awa      Use awa-g2p (+ optional DIC.DAT 21,896 words, 0.05s, default)\n");
     printf("  -yomi     Use mame-yomi G2P (5,330 kanji, requires YOMI.DAT)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
     printf("  -10k      Output 10.417 kHz ADPCM (smaller buffer)\n");
@@ -1736,9 +1744,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("awa-tts for X68000 v1.3.1 (%s + %s + %s, %d Hz ADPCM)\n",
+    if (!use_yomi) dic_load("DIC.DAT");
+    printf("awa-tts for X68000 v1.3.2 (%s + %s + %s, %d Hz ADPCM)\n",
            use_754b ? "754B" : "2KB",
-           use_yomi ? "mame-yomi" : "awa-g2p",
+           use_yomi ? "mame-yomi" : (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p"),
            use_fast ? "Zero-FFT" : "HQ-FFT", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();

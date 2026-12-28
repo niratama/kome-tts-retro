@@ -28,6 +28,7 @@
 #include "model_x68k_w.h"
 #include "lut_fixed.h"
 #include "yomi_sjis.h"
+#include "kana_to_phonemes.h"
 
 #define MAX_TOKENS     96
 #define ADPCM_BUF_SIZE 65000
@@ -1352,9 +1353,11 @@ static int has_sjis_bytes(const char *s) {
 }
 
 static void print_help(void) {
-    printf("kome-tts for X68000 v1.2.1 (15.8KB neural TTS + external YOMI.DAT G2P)\n");
+    printf("kome-tts for X68000 v1.3.0 (15.8KB neural TTS + YOMI.DAT / fast DIC.DAT)\n");
     printf("Usage: kome68k.x [options] [text|phonemes]\n");
     printf("Options:\n");
+    printf("  -yomi     Use mame-yomi neural G2P (5,330 kanji, YOMI.DAT, default)\n");
+    printf("  -dic      Use fast awa-g2p + DIC.DAT G2P (21,896 words, 0.05s!)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
     printf("  -10k      Output 10.417 kHz ADPCM (faster, smaller)\n");
     printf("  -long     Play built-in long demo phrase\n");
@@ -1362,6 +1365,7 @@ static void print_help(void) {
     printf("Examples:\n");
     printf("  kome68k.x\n");
     printf("  kome68k.x <SJIS Japanese text>\n");
+    printf("  kome68k.x -dic <SJIS Japanese text>\n");
     printf("  kome68k.x -10k <SJIS Japanese text>\n");
     printf("  kome68k.x \"h/1 a/1 sh/2 i/2\"\n");
 }
@@ -1378,6 +1382,7 @@ int main(int argc, char **argv) {
     const char *sample = sample_short;
     int sr = 15625;
     int adpcm_mode = 0x0403; /* 15.625 kHz L+R */
+    int use_dic = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "-h") == 0 ||
@@ -1390,6 +1395,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-15k") == 0) {
             sr = 15625;
             adpcm_mode = 0x0403; /* 15.625 kHz L+R */
+        } else if (strcmp(argv[i], "-dic") == 0 || strcmp(argv[i], "-awa") == 0 || strcmp(argv[i], "-fastg2p") == 0) {
+            use_dic = 1;
+        } else if (strcmp(argv[i], "-yomi") == 0) {
+            use_dic = 0;
         } else if (strcmp(argv[i], "-long") == 0) {
             sample = sample_long;
         } else {
@@ -1398,7 +1407,9 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    printf("kome-tts for X68000 v1.2.1 (SJIS-G2P + FULL-ASM, %d Hz ADPCM)\n", sr);
+    if (use_dic) dic_load("DIC.DAT");
+    printf("kome-tts for X68000 v1.3.0 (%s + FULL-ASM, %d Hz ADPCM)\n",
+           use_dic ? (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p") : "mame-yomi", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
     int n = 0;
@@ -1408,9 +1419,15 @@ int main(int argc, char **argv) {
     struct iocs_time t0 = _iocs_ontime();
 #endif
     if (has_sjis_bytes(sample)) {
-        printf("G2P (SJIS mame-yomi)... ");
-        fflush(stdout);
-        n = yomi_sjis_to_phonemes(sample, ids, pitch, MAX_TOKENS);
+        if (use_dic) {
+            printf("G2P (%s)... ", g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p");
+            fflush(stdout);
+            n = dic_sjis_to_phonemes(sample, ids, pitch, MAX_TOKENS);
+        } else {
+            printf("G2P (SJIS mame-yomi)... ");
+            fflush(stdout);
+            n = yomi_sjis_to_phonemes(sample, ids, pitch, MAX_TOKENS);
+        }
         printf("%d tokens\n", n);
         if (n <= 2) { printf("Nothing to speak.\n"); return 0; }
     } else {

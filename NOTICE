@@ -19,11 +19,19 @@ from the following Apache License 2.0 open-source projects:
    native C headers, reimplemented 2-bit neural G2P + exception memory in fixed-point C
    and MC68000 register-resident block-4 assembly (src/yomi_sjis.h).
 
-3. awa-tts (awa-voice-2kb.k2fn & awa-g2p.ag2u)
+3. awa-tts (awa-voice-2kb.k2fn, awa-voice-754b.a5v2 & awa-g2p.ag2u)
    https://github.com/sizumita/awa-tts
    Copyright 2026 awa-tts contributors
    Licensed under the Apache License, Version 2.0.
-   Modifications: Pre-decoded K2FN acoustic model and AG2U kanji G2P tables into
+   Modifications: Pre-decoded K2FN/A5V2 acoustic models and AG2U kanji G2P tables into
    Shift-JIS native fixed-point C headers, implemented sparse MC68000 assembly ConvNeXt,
-   direct 15.625 kHz Mel-DCT-to-cepstrum vocoder, and switchable G2P (-awa / -yomi)
+   direct 15.625 kHz Mel-DCT-to-cepstrum & Tier 2 Zero-FFT vocoders, and switchable G2P
    for SHARP X68000 (Human68k).
+
+4. SudachiDict (small_lex)
+   https://github.com/WorksApplications/SudachiDict
+   Copyright Works Applications Co., Ltd.
+   Licensed under the Apache License, Version 2.0.
+   Modifications: Extracted 21,896 frequent kanji words/verb stems and 3,758 single-kanji
+   readings into a Shift-JIS (CP932) MC68000 big-endian binary dictionary (DIC.DAT) via
+   tools/build_dic.py for fast O(L log N) longest-match G2P (src/dic_g2p_sjis.h).

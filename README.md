@@ -7,7 +7,7 @@
 - **X68000 単体で漢字かな混じり文をオフライン音声合成**: Human68k のコマンドラインから Shift-JIS の日本語を直接入力し、内蔵 ADPCM（15.625 kHz / 10.417 kHz）で再生します。
 - **2 つの実行ファイルを収録**:
   - **`kome68k.x`**（`kome-min.tts` 15.8 KB ＋ `mame-yomi` 5,330 漢字 G2P）
-  - **`awa68k.x`**（`awa-voice-2kb` 2.0 KB / **`awa-voice-754b` 754 B** 切替式 ＋ **HQ Real-FFT / Tier 2 Zero-FFT ボコーダ**切替式 ＋ `awa-g2p` / `mame-yomi` 切替式）
+  - **`awa68k.x`**（`awa-voice-2kb` 2.0 KB / `awa-voice-754b` 754 B 切替式 ＋ HQ Real-FFT / Tier 2 Zero-FFT ボコーダ切替式 ＋ `awa-g2p`＋外部拡張辞書 `DIC.DAT` / `mame-yomi` 切替式）
 - **Unicode 変換テーブルゼロの Shift-JIS ネイティブ設計**: ビルド時に辞書キーを CP932 へ事前変換し、実行時の文字コード変換コストを排除。
 - **MC68000 特化最適化**:
   - レジスタ常駐 3-bit / 2-bit 行列ベクトル積 ASM（乗算命令 `MULS.W` ゼロ）
@@ -21,10 +21,11 @@
 
 ## X68000 (Human68k) での使い方
 
-アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.3.1`**（`bin/awa68k_1.3.1.x` / `bin/kome68k_1.2.1.x` / 共有辞書 `bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
+アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.3.2`**（`bin/awa68k_1.3.2.x` / `bin/kome68k_1.3.0.x` / 共有辞書 `bin/DIC.DAT`・`bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
 
 > [!NOTE]
-> `v1.2.0` より `mame-yomi` 辞書（310 KB）を外部ファイル **`YOMI.DAT`**（MC68000 ビッグエンディアンネイティブ形式）へ分離し、`kome68k.x`（123.6 KB）と `awa68k.x`（170.7 KB）で共有する構成にしています。`kome68k.x` の日本語入力や `awa68k.x -yomi` を使う場合は、同じディレクトリに `YOMI.DAT` を配置してください（`awa68k.x -awa` のみ使う場合は不要です）。
+> - **`DIC.DAT`（329 KB、推奨・超高速）**: SudachiDict（Apache-2.0）由来の **21,896 熟語・動詞活用＋3,758 単漢字** を収録した外部拡張辞書です。同じディレクトリに置くと `awa68k.x`（デフォルト）および `kome68k.x -dic` で自動読み込みされ、「仕事納め」「箸を拾った」等も **0.05 秒（10 MHz）** で読み上げます（`mame-yomi` 比約 500 倍高速）。
+> - **`YOMI.DAT`（310 KB、高精度ニューラル G2P）**: `mame-yomi`（5,330 漢字）用の外部辞書です。`kome68k.x`（デフォルト）や `awa68k.x -yomi` を使う場合に配置してください。
 
 ### `awa68k.x`（2 KB / 754 B 切替式モデル＋Zero-FFT / HQ-FFT ボコーダ＋切替式 G2P）
 
@@ -63,6 +64,8 @@ C>kome68k.x
 
 | オプション | 説明 |
 |---|---|
+| `-yomi` | `mame-yomi` ニューラル G2P を使用（5,330 漢字、要 `YOMI.DAT`、デフォルト） |
+| `-dic` | 高速 `awa-g2p` ＋ 外部辞書 `DIC.DAT` を使用（21,896 語＋3,758 漢字、**0.05 秒**、`-awa` も可） |
 | `-15k` | 15.625 kHz ADPCM 出力（デフォルト） |
 | `-10k` | 10.417 kHz ADPCM 出力（高速・省バッファ） |
 | `-long` | 内蔵の長文デモフレーズを再生 |
@@ -185,3 +188,4 @@ python awa/tools/verify_awa.py --x68k test
 - **[kome-tts](https://git.satoru.net/kome-tts/)** — `kome-min.tts`（Apache-2.0）
 - **[mame-tts](https://github.com/shunmoridev/mame-tts)** — `mame-yomi`（Apache-2.0）
 - **[awa-tts](https://github.com/sizumita/awa-tts)** — `awa-voice-2kb.k2fn` / `awa-voice-754b.a5v2` / `awa-g2p.ag2u`（Apache-2.0）
+- **[SudachiDict](https://github.com/WorksApplications/SudachiDict)** — 外部拡張辞書 `DIC.DAT` の元データ（Works Applications Co., Ltd., Apache-2.0）
