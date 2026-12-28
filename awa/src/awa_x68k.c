@@ -1695,8 +1695,9 @@ static void print_help(void) {
     printf("  -754b     Use 754 B A5V2 model (ultra-fast decoder, ~3x lighter!)\n");
     printf("  -hq       Use HQ 15.625 kHz Real-FFT vocoder (default)\n");
     printf("  -fast     Use Zero-FFT wavetable + Biquad vocoder (5-6x faster voc!)\n");
-    printf("  -awa      Use awa-g2p (+ optional DIC.DAT 21,896 words, 0.05s, default)\n");
+    printf("  -awa      Use awa-g2p (+ optional DIC.DAT, 0.05s, default)\n");
     printf("  -yomi     Use mame-yomi G2P (5,330 kanji, requires YOMI.DAT)\n");
+    printf("  -dicfile <path>  Specify external dictionary file (default: DIC.DAT)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
     printf("  -10k      Output 10.417 kHz ADPCM (smaller buffer)\n");
     printf("  -help     Show this help message\n");
@@ -1714,6 +1715,7 @@ int main(int argc, char **argv) {
     int use_yomi = 0;
     int use_fast = 0;
     int use_754b = 0;
+    const char *dic_path = "DIC.DAT";
 
     int i;
     for (i = 1; i < argc; i++) {
@@ -1731,6 +1733,9 @@ int main(int argc, char **argv) {
             use_yomi = 1;
         } else if (strcmp(argv[i], "-awa") == 0) {
             use_yomi = 0;
+        } else if ((strcmp(argv[i], "-dicfile") == 0 || strcmp(argv[i], "-df") == 0) && i + 1 < argc) {
+            dic_path = argv[++i];
+            use_yomi = 0;
         } else if (strcmp(argv[i], "-fast") == 0 || strcmp(argv[i], "-zerofft") == 0) {
             use_fast = 1;
         } else if (strcmp(argv[i], "-hq") == 0) {
@@ -1744,7 +1749,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!use_yomi) dic_load("DIC.DAT");
+    if (!use_yomi) dic_load(dic_path);
     printf("awa-tts for X68000 v1.3.3 (%s + %s + %s, %d Hz ADPCM)\n",
            use_754b ? "754B" : "2KB",
            use_yomi ? "mame-yomi" : (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p"),

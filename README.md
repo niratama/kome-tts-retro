@@ -45,8 +45,9 @@ C>awa68k.x
 | `-754b` | 754 B `awa-voice-754b.a5v2` モデルを使用（`-mini` も可、**Decoder 2.4× 高速**） |
 | `-hq` | 15.625 kHz Real-FFT 最小位相ボコーダを使用（デフォルト、高音質） |
 | `-fast` | Tier 2 Zero-FFT Wavetable ＋ 2バンド Biquad ボコーダ（`-zerofft` も可、**Vocoder 約4× 高速**） |
-| `-awa` | `awa-g2p` を使用（1,200 漢字＋数字・英字対応、**超高速 0.04 秒**、デフォルト） |
+| `-awa` | `awa-g2p`（＋ `DIC.DAT` 自動読み込み）を使用（デフォルト） |
 | `-yomi` | `mame-yomi` を使用（5,330 漢字フル対応、要 `YOMI.DAT`） |
+| `-dicfile <path>` | 外部辞書ファイルを指定（`-df` も可、例: `-dicfile DIC_FULL.DAT` / `D:\DIC.DAT`） |
 | `-15k` | 15.625 kHz ADPCM 出力（デフォルト） |
 | `-10k` | 10.417 kHz ADPCM 出力（バッファ節約） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
@@ -65,7 +66,8 @@ C>kome68k.x
 | オプション | 説明 |
 |---|---|
 | `-yomi` | `mame-yomi` ニューラル G2P を使用（5,330 漢字、要 `YOMI.DAT`、デフォルト） |
-| `-dic` | 高速 `awa-g2p` ＋ 外部辞書 `DIC.DAT` を使用（21,896 語＋3,758 漢字、**0.05 秒**、`-awa` も可） |
+| `-dic` | 高速 `awa-g2p` ＋ 外部辞書 `DIC.DAT` を使用（**0.05 秒**、`-awa` も可） |
+| `-dicfile <path>` | 指定した外部辞書（例: `DIC_FULL.DAT`）で高速 G2P を使用（`-df` も可） |
 | `-15k` | 15.625 kHz ADPCM 出力（デフォルト） |
 | `-10k` | 10.417 kHz ADPCM 出力（高速・省バッファ） |
 | `-long` | 内蔵の長文デモフレーズを再生 |

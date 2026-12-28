@@ -1357,7 +1357,8 @@ static void print_help(void) {
     printf("Usage: kome68k.x [options] [text|phonemes]\n");
     printf("Options:\n");
     printf("  -yomi     Use mame-yomi neural G2P (5,330 kanji, YOMI.DAT, default)\n");
-    printf("  -dic      Use fast awa-g2p + DIC.DAT G2P (21,896 words, 0.05s!)\n");
+    printf("  -dic      Use fast awa-g2p + DIC.DAT G2P (0.05s!)\n");
+    printf("  -dicfile <path>  Use fast G2P with specified dictionary file\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
     printf("  -10k      Output 10.417 kHz ADPCM (faster, smaller)\n");
     printf("  -long     Play built-in long demo phrase\n");
@@ -1383,6 +1384,7 @@ int main(int argc, char **argv) {
     int sr = 15625;
     int adpcm_mode = 0x0403; /* 15.625 kHz L+R */
     int use_dic = 0;
+    const char *dic_path = "DIC.DAT";
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "-h") == 0 ||
@@ -1397,6 +1399,9 @@ int main(int argc, char **argv) {
             adpcm_mode = 0x0403; /* 15.625 kHz L+R */
         } else if (strcmp(argv[i], "-dic") == 0 || strcmp(argv[i], "-awa") == 0 || strcmp(argv[i], "-fastg2p") == 0) {
             use_dic = 1;
+        } else if ((strcmp(argv[i], "-dicfile") == 0 || strcmp(argv[i], "-df") == 0) && i + 1 < argc) {
+            dic_path = argv[++i];
+            use_dic = 1;
         } else if (strcmp(argv[i], "-yomi") == 0) {
             use_dic = 0;
         } else if (strcmp(argv[i], "-long") == 0) {
@@ -1407,7 +1412,7 @@ int main(int argc, char **argv) {
     }
 
     init_tables(sr);
-    if (use_dic) dic_load("DIC.DAT");
+    if (use_dic) dic_load(dic_path);
     printf("kome-tts for X68000 v1.3.1 (%s + FULL-ASM, %d Hz ADPCM)\n",
            use_dic ? (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p") : "mame-yomi", sr);
 
