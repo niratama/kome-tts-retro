@@ -1,6 +1,6 @@
 /*
- * awa_x68k.c - SHARP X68000 / X68000 Z / Z2 port of awa-tts (2 KB K2FN)
- * Version: awa-v2 (Streaming low-RAM, 50% sine-window OLA, 15.625 kHz ADPCM, SJIS/UTF-8 kana)
+ * awa_x68k.c - SHARP X68000 / X68000 Z / Z2 port of awa-tts (2 KB K2FN & 754 B A5V2)
+ * Version: v1.3.0 (Dual model -2kb/-754b, Dual vocoder -hq/-fast Zero-FFT, Dual G2P -awa/-yomi)
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -14,6 +14,7 @@
 #include "../../src/lut_fixed.h"
 #include "awa_model_fixed.h"
 #include "awa_model_x68k.h"
+#include "awa_model_754b.h"
 #include "awa_g2p_sjis.h"
 #include "../../src/yomi_sjis.h"
 
@@ -551,6 +552,7 @@ static inline int32_t sparse_dot_68k(const int16_t *x, const int8_t *sp, int cnt
 }
 
 static void run_stack_q10(int16_t *h, int T, int D, int H, int ksz, int loop_off, int loops,
+                          const int16_t *gb_g_q12, const int16_t *gb_b_q12,
                           const int16_t *dw_q12,
                           const uint8_t *w1_cnt, const int8_t *w1_sp, int16_t w1_sc_q14,
                           const uint8_t *w2_cnt, const int8_t *w2_sp, const int16_t *w2_sc_q14) {
@@ -558,8 +560,8 @@ static void run_stack_q10(int16_t *h, int T, int D, int H, int ksz, int loop_off
     int l, t, d, j;
     for (l = 0; l < loops; l++) {
         int dil = 1 << (l % 3);
-        const int16_t *g = AWA_GB_G_Q12 + (loop_off + l) * D;
-        const int16_t *b = AWA_GB_B_Q12 + (loop_off + l) * D;
+        const int16_t *g = gb_g_q12 + (loop_off + l) * D;
+        const int16_t *b = gb_b_q12 + (loop_off + l) * D;
         for (t = 0; t < T; t++) {
             const int16_t *ht = h + t * D;
             uint32_t s = 0;
@@ -948,7 +950,7 @@ static inline uint32_t exp_q12_to_q16_fast(int32_t x_q12) {
     }
 }
 
-/* Fused hd(22) -> minphase filter H_r, H_i (Q12) at 15.625 kHz (eliminates zh/zn matmul!) */
+/* Fused hd(22) -> minphase filter H_r, H_i (Q12) at 15.625 kHz (eliminates zh/zn matmul for 2KB!) */
 static void compute_minphase_from_hd(const int16_t *hdt, const int16_t *wcep_q13, const int16_t *cmean_q10,
                                      int cb_len, int n_fft, int add_gphase, int16_t *hr_q12, int16_t *hi_q12) {
     static int16_t cep[256];
@@ -980,11 +982,288 @@ static void compute_minphase_from_hd(const int16_t *hdt, const int16_t *wcep_q13
     }
 }
 
+/* General z(ch/cn) -> minphase filter H_r, H_i (Q12) at 15.625 kHz (for 754B A5V2 with spectral prior) */
+static void compute_minphase_from_z(const int16_t *z_q10, const int16_t *cb_q13, int z_dim,
+                                    int cb_len, int n_fft, const int16_t *gphase_q12, int n_phase,
+                                    int16_t *hr_q12, int16_t *hi_q12) {
+    static int16_t cep[256];
+    static int16_t cr[129], ci[129];
+    int h = n_fft >> 1, q, k, i;
+    memset(cep, 0, (size_t)n_fft * sizeof(int16_t));
+    for (q = 0; q < cb_len; q++) {
+        int32_t acc = dot_i16_68k(z_q10, cb_q13 + q * z_dim, z_dim);
+        cep[q] = sat16(acc >> 13); /* Q10 * Q13 >> 13 = Q10 */
+    }
+    if (gphase_q12) {
+        int np = n_phase < 11 ? n_phase : 11;
+        for (i = 0; i < np; i++) {
+            int16_t gp = gphase_q12[i] >> 2;
+            cep[1 + i] -= gp;
+            cep[n_fft - 1 - i] += gp;
+        }
+    }
+    rfft_i16(cep, n_fft, cr, ci, 0x0000u);
+    for (k = 0; k <= h; k++) {
+        uint32_t g_q16 = exp_q12_to_q16_fast((int32_t)cr[k] << 3);
+        uint16_t ph = (uint16_t)(((int32_t)ci[k] * 10430L) >> 9);
+        uint16_t idx = ph >> 7;
+        int16_t cs = LUT_SIN512[(idx + 128) & 511];
+        int16_t sn = (k == 0 || k == h) ? 0 : LUT_SIN512[idx & 511];
+        int32_t g_q12 = (int32_t)(g_q16 >> 4);
+        if (g_q12 > 32767) g_q12 = 32767;
+        hr_q12[k] = mul_q15_68k((int16_t)g_q12, cs);
+        hi_q12[k] = mul_q15_68k((int16_t)g_q12, sn);
+    }
+}
+
+typedef struct {
+    int D, eh, dh, el, dl, ek, dk, ch, cn, n_phase;
+    int16_t durb1_q12, f0_bias_q12;
+    const int16_t *art_emb_q12, *pros_proj_q12, *gb_g_q12, *gb_b_q12;
+    const int16_t *base_dur_q12, *dur_w_q12, *dur_lin_q12, *pos_q12;
+    const int16_t *f0_h_q12, *f0_lin_q12, *f0_d_q12, *f0_kern_q14;
+    const int16_t *out_v_q12, *out_n_q12, *mcep_mean_q10, *gphase_q12;
+    const int16_t *edw_q12, *ew2_sc_q14;
+    const uint8_t *ew1_cnt, *ew2_cnt;
+    const int8_t  *ew1_sp,  *ew2_sp;
+    int16_t        ew1_sc_q14;
+    const int16_t *ddw_q12, *dw2_sc_q14;
+    const uint8_t *dw1_cnt, *dw2_cnt;
+    const int8_t  *dw1_sp,  *dw2_sp;
+    int16_t        dw1_sc_q14;
+    const int16_t *prior_h_q10, *prior_n_q10;
+    const int16_t *cbh15_q13, *cbn15_q13;
+} AwaModelDesc;
+
+static const AwaModelDesc MODEL_2KB = {
+    AWA_D, AWA_EH, AWA_DH, AWA_EL, AWA_DL, AWA_EK, AWA_DK, AWA_CH, AWA_CN, AWA_NPHASE,
+    AWA_DURB1_Q12, AWA_F0_BIAS_Q12,
+    AWA_ART_EMB_Q12, AWA_PROS_PROJ_Q12, AWA_GB_G_Q12, AWA_GB_B_Q12,
+    AWA_BASE_DUR_Q12, AWA_DUR_W_Q12, AWA_DUR_LIN_Q12, AWA_POS_Q12,
+    AWA_F0_H_Q12, AWA_F0_LIN_Q12, AWA_F0_D_Q12, AWA_F0_KERN_Q14,
+    AWA_OUT_V_Q12, AWA_OUT_N_Q12, AWA_MCEP_MEAN_Q10, AWA_GPHASE_Q12,
+    AWA_EDW_Q12, AWA_EW2_SC_Q14, AWA_EW1_CNT, AWA_EW2_CNT, AWA_EW1_SP, AWA_EW2_SP, AWA_EW1_SC_Q14,
+    AWA_DDW_Q12, AWA_DW2_SC_Q14, AWA_DW1_CNT, AWA_DW2_CNT, AWA_DW1_SP, AWA_DW2_SP, AWA_DW1_SC_Q14,
+    NULL, NULL, NULL, NULL
+};
+
+static const AwaModelDesc MODEL_754B = {
+    A5_D, A5_H, A5_H, A5_EL, A5_DL, A5_K, A5_K, A5_CH, A5_CN, A5_NPHASE,
+    A5_DURB1_Q12, A5_F0_BIAS_Q12,
+    A5_ART_EMB_Q12, A5_PROS_PROJ_Q12, A5_GB_G_Q12, A5_GB_B_Q12,
+    A5_BASE_DUR_Q12, A5_DUR_W_Q12, A5_DUR_LIN_Q12, A5_POS_Q12,
+    A5_F0_H_Q12, A5_F0_LIN_Q12, A5_F0_D_Q12, A5_F0_KERN_Q14,
+    A5_OUT_V_Q12, A5_OUT_N_Q12, A5_MCEP_MEAN_Q10, A5_GPHASE_Q12,
+    A5_DW_Q12, A5_W2_SC_Q14, A5_W1_CNT, A5_W2_CNT, A5_W1_SP, A5_W2_SP, A5_W1_SC_Q14,
+    A5_DW_Q12, A5_W2_SC_Q14, A5_W1_CNT, A5_W2_CNT, A5_W1_SP, A5_W2_SP, A5_W1_SC_Q14,
+    A5_PRIOR_H_Q10, A5_PRIOR_N_Q10, A5_CBH15_Q13, A5_CBN15_Q13
+};
+
 #ifdef __m68k__
 static int g_g2p_cs = 0, g_dec_cs = 0, g_voc_cs = 0;
 #endif
 
-static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
+/* ==========================================================================
+ * Tier 2 Zero-FFT Vocoder (15.625 kHz): 64-sample Wavetable + Dual Biquad LFSR
+ * ZERO FFTs, ZERO <math.h>, 100% integer MC68000-friendly!
+ * ========================================================================== */
+static int32_t eval_mel_dct_q10(const int16_t *z, int ch, int freq_hz) {
+    int bin = (int)(((int32_t)freq_hz * 127L) / 7812L);
+    if (bin < 0) bin = 0;
+    else if (bin > 127) bin = 127;
+    int th = AWA_MEL_TH15_U8[bin]; /* 0..255 -> 0..pi in LUT_SIN512 */
+    int32_t acc = (int32_t)z[0] << 15;
+    int k, ang = th;
+    for (k = 1; k < ch; k++, ang += th) {
+        acc += (int32_t)z[k] * (int32_t)LUT_SIN512[(ang + 128) & 511];
+    }
+    return acc >> 15; /* Q10 */
+}
+
+static void mk_biquad_bp_q14(int fc_hz, int q_x100, int16_t *b0_o, int16_t *a1_o, int16_t *a2_o) {
+    /* w0 = 2*pi * fc / 15625 -> index in 512: fc * 512 / 15625 */
+    int idx = (int)(((int32_t)fc_hz * 512L) / 15625L) & 511;
+    int32_t sw = LUT_SIN512[idx];                  /* Q15 */
+    int32_t cw = LUT_SIN512[(idx + 128) & 511];    /* Q15 */
+    /* alpha = sw / (2 * Q) in Q15 = (sw * 50) / q_x100 */
+    int32_t al = (sw * 50L) / q_x100;              /* Q15 */
+    if (al < 16) al = 16;
+    int32_t den = 32768L + al;                     /* Q15 */
+    *b0_o = (int16_t)((al * 16384L) / den);
+    *a1_o = (int16_t)((-2L * cw * 16384L) / den);
+    *a2_o = (int16_t)(((32768L - al) * 16384L) / den);
+}
+
+static void vocode_zero_fft_15k(int T, int out_sr, const AwaModelDesc *M) {
+    /* 10 coarse Mel noise anchors in 700..7400 Hz (5 in Band 1, 5 in Band 2) */
+    static const int16_t N_HZ[10] = { 750, 1200, 1750, 2400, 3200, 4100, 4900, 5700, 6500, 7300 };
+    static int16_t wt_prev[64], wt_cur[64];
+    static int16_t zh[32], zn[16];
+    int D = M->D, ch = M->ch, cn = M->cn, n_phase = M->n_phase;
+    const int16_t *out_v_q12 = M->out_v_q12, *out_n_q12 = M->out_n_q12;
+    const int16_t *mcep_mean_q10 = M->mcep_mean_q10, *gphase_q12 = M->gphase_q12;
+    const int16_t *prior_h_q10 = M->prior_h_q10, *prior_n_q10 = M->prior_n_q10;
+    int t, i, j, k, d, m;
+
+    memset(wt_prev, 0, sizeof(wt_prev));
+    uint32_t ph_q16 = 0;
+    uint32_t lfsr = 0xACE1u;
+    int32_t x1_1 = 0, x2_1 = 0, y1_1 = 0, y2_1 = 0;
+    int32_t x1_2 = 0, x2_2 = 0, y1_2 = 0, y2_2 = 0;
+    int32_t samp_acc = 0; /* rational accumulator for 166.667 samples/frame (500/3) */
+    uint32_t rs_pos = 0;
+    uint32_t rs_inc = (out_sr == 15625) ? 65536UL : ((15625UL << 16) / (uint32_t)out_sr);
+    int16_t prev_s = 0;
+    int16_t fbuf[176];
+
+    for (t = 0; t < T; t++) {
+        if ((t & 15) == 0) { putchar('.'); fflush(stdout); }
+        const int16_t *hdt = g_hd + t * D;
+        int fid = g_ids[g_ix[t]];
+
+        /* 1. Project zh (ch) & zn (cn) in Q10 (+ optional analytic prior for 754B) */
+        for (k = 0; k < ch; k++) {
+            int32_t s = 0;
+            for (d = 0; d < D; d++) s += (int32_t)hdt[d] * (int32_t)out_v_q12[d * ch + k];
+            int32_t v = (s >> 12) + mcep_mean_q10[k];
+            if (prior_h_q10) v += prior_h_q10[fid * ch + k];
+            zh[k] = sat16(v);
+        }
+        for (k = 0; k < cn; k++) {
+            int32_t s = 0;
+            for (d = 0; d < D; d++) s += (int32_t)hdt[d] * (int32_t)out_n_q12[d * cn + k];
+            int32_t v = (s >> 12) + mcep_mean_q10[ch + k];
+            if (prior_n_q10) v += prior_n_q10[fid * cn + k];
+            zn[k] = sat16(v);
+        }
+
+        /* 2. F0 in Hz */
+        uint32_t hz_q8 = (exp_q12_to_q16_fast(g_f0[t]) >> 8) * 200UL;
+        if (hz_q8 < (50UL << 8)) hz_q8 = 50UL << 8;
+        else if (hz_q8 > (1100UL << 8)) hz_q8 = 1100UL << 8;
+        int f_cur = (int)(hz_q8 >> 8);
+        uint32_t step_q16 = (hz_q8 << 8) / 15625UL;
+
+        /* 3. Build 64-sample single-cycle wavetable directly from zh (ZERO FFT!) */
+        memset(wt_cur, 0, sizeof(wt_cur));
+        if (zh[0] > -11776) {
+            int h_nyq = 7188 / f_cur; /* 0.46 * 15625 = 7187.5 */
+            if (h_nyq < 1) h_nyq = 1;
+            int n_harm = h_nyq > 24 ? 24 : h_nyq;
+            /* norm_h = sqrt(2 / h_nyq) in Q12 = isqrt32((2 << 24) / h_nyq) */
+            int32_t norm_h_q12 = (int32_t)isqrt32((2UL << 24) / (uint32_t)h_nyq);
+            int np = n_phase < 8 ? n_phase : 8;
+            for (m = 1; m <= n_harm; m++) {
+                int fh = f_cur * m;
+                if (fh >= 7600) break;
+                int32_t lm_q10 = eval_mel_dct_q10(zh, ch, fh);
+                uint32_t ex_q16 = exp_q12_to_q16_fast(lm_q10 << 2);
+                int32_t amp_q12 = (int32_t)(((ex_q16 >> 4) * (uint32_t)norm_h_q12) >> 12);
+                if (amp_q12 < 2) continue;
+                if (amp_q12 > 16384) amp_q12 = 16384;
+                int16_t amp16 = (int16_t)amp_q12;
+
+                /* Glottal phase dispersion + quadratic chirp 0.14*m*(m-1) */
+                int32_t gp_512 = (int32_t)(m * (m - 1)) * 11L; /* 0.14 * 512 / 2pi = 11.4 */
+                int bin512 = (int)(((int32_t)fh * 512L) / 24000L);
+                for (i = 0; i < np; i++) {
+                    int sv = LUT_SIN512[((i + 1) * bin512) & 511]; /* Q15 */
+                    /* 2 * val(Q12) * sv(Q15) * (512/2pi = 81.5) >> 27 */
+                    gp_512 += (((int32_t)gphase_q12[i] * sv) >> 19) >> 1;
+                }
+                int ph_idx = (int)(gp_512 & 511);
+                int step512 = (m * 8) & 511; /* 512 / 64 = 8 */
+                for (i = 0; i < 64; i++, ph_idx += step512) {
+                    wt_cur[i] = sat16((int32_t)wt_cur[i] + mul_q15_68k(amp16, LUT_SIN512[(ph_idx + 128) & 511]));
+                }
+            }
+        }
+        if (t == 0) memcpy(wt_prev, wt_cur, sizeof(wt_prev));
+
+        /* 4. 2-Band noise energy & centroids -> Dual RBJ Biquad Bandpass */
+        int16_t b0_1 = 0, a1_1 = 0, a2_1 = 0, b0_2 = 0, a1_2 = 0, a2_2 = 0;
+        int16_t g1_q12 = 0, g2_q12 = 0;
+        if (zn[0] > -11264) {
+            uint32_t p1 = 1, p2 = 1;
+            uint32_t f1 = 0, f2 = 0;
+            for (k = 0; k < 10; k++) {
+                int32_t lm_q10 = eval_mel_dct_q10(zn, cn, N_HZ[k]);
+                uint32_t pw = exp_q12_to_q16_fast(lm_q10 << 3) >> 4; /* exp(2*lm) in Q12 */
+                if (pw > 65535UL) pw = 65535UL;
+                if (k < 5) { p1 += pw; f1 += pw * (uint32_t)N_HZ[k]; }
+                else       { p2 += pw; f2 += pw * (uint32_t)N_HZ[k]; }
+            }
+            int fc1 = (int)(f1 / p1); if (fc1 < 700) fc1 = 700; else if (fc1 > 3600) fc1 = 3600;
+            int fc2 = (int)(f2 / p2); if (fc2 < 4000) fc2 = 4000; else if (fc2 > 7200) fc2 = 7200;
+            /* g = sqrt(p / 5) * 1.45 in Q12: p is Q12 -> (p << 12) / 5 -> sqrt is Q12 */
+            g1_q12 = (int16_t)((isqrt32((p1 << 12) / 5UL) * 145UL) / 100UL);
+            g2_q12 = (int16_t)((isqrt32((p2 << 12) / 5UL) * 145UL) / 100UL);
+            if (g1_q12 > 16384) g1_q12 = 16384;
+            if (g2_q12 > 16384) g2_q12 = 16384;
+            if (g1_q12 >= 4) mk_biquad_bp_q14(fc1, 125, &b0_1, &a1_1, &a2_1);
+            if (g2_q12 >= 4) mk_biquad_bp_q14(fc2, 115, &b0_2, &a1_2, &a2_2);
+        }
+
+        /* 5. Render ~167 samples (exact 500/3 per frame) at 15.625 kHz */
+        int32_t next_acc = samp_acc + 500;
+        int n_samp = (int)((next_acc / 3) - (samp_acc / 3));
+        samp_acc = next_acc;
+        int do_n1 = (g1_q12 >= 4), do_n2 = (g2_q12 >= 4);
+
+        for (j = 0; j < n_samp; j++) {
+            ph_q16 = (ph_q16 + step_q16) & 0xFFFFu;
+            int i0 = (int)(ph_q16 >> 10);       /* 0..63 */
+            int i1 = (i0 + 1) & 63;
+            int fr = (int)((ph_q16 >> 2) & 255); /* 0..255 */
+            int32_t vp = wt_prev[i0] + (((int32_t)(wt_prev[i1] - wt_prev[i0]) * fr) >> 8);
+            int32_t vc = wt_cur[i0]  + (((int32_t)(wt_cur[i1]  - wt_cur[i0])  * fr) >> 8);
+            /* Crossfade alpha = j / n_samp (~ j * 256 / 167 = (j * 3) >> 1) */
+            int alpha = (j * 256) / n_samp;
+            int32_t voiced = vp + (((vc - vp) * alpha) >> 8);
+
+            int32_t nsum = 0;
+            if (do_n1 || do_n2) {
+                uint32_t lsb = lfsr & 1u;
+                lfsr >>= 1;
+                if (lsb) lfsr ^= 0xD0000001u;
+                /* Q12 white noise in [-4096..+4095] * 1.732 */
+                int32_t wn = ((int32_t)(int16_t)(lfsr >> 16) * 7094L) >> 15;
+                if (do_n1) {
+                    int32_t y0 = ((int32_t)b0_1 * (wn - x2_1) - (int32_t)a1_1 * y1_1 - (int32_t)a2_1 * y2_1) >> 14;
+                    x2_1 = x1_1; x1_1 = wn; y2_1 = y1_1; y1_1 = y0;
+                    nsum += (y0 * (int32_t)g1_q12) >> 12;
+                }
+                if (do_n2) {
+                    int32_t y0 = ((int32_t)b0_2 * (wn - x2_2) - (int32_t)a1_2 * y1_2 - (int32_t)a2_2 * y2_2) >> 14;
+                    x2_2 = x1_2; x1_2 = wn; y2_2 = y1_2; y1_2 = y0;
+                    nsum += (y0 * (int32_t)g2_q12) >> 12;
+                }
+            }
+            fbuf[j] = sat16((voiced + nsum) << 2);
+        }
+        memcpy(wt_prev, wt_cur, sizeof(wt_prev));
+
+        if (out_sr == 15625) {
+            for (j = 0; j < n_samp; j++) adpcm_push_sample(&g_adpcm, fbuf[j]);
+        } else {
+            while (rs_pos < ((uint32_t)n_samp << 16)) {
+                int idx = (int)(rs_pos >> 16);
+                int32_t frac = (int32_t)((rs_pos & 0xFFFFu) >> 8);
+                int16_t s0 = (idx == 0) ? prev_s : fbuf[idx - 1];
+                int16_t s1 = fbuf[idx];
+                adpcm_push_sample(&g_adpcm, (int16_t)(s0 + (((int32_t)(s1 - s0) * frac) >> 8)));
+                rs_pos += rs_inc;
+            }
+            prev_s = fbuf[n_samp - 1];
+            rs_pos -= ((uint32_t)n_samp << 16);
+        }
+    }
+    adpcm_flush(&g_adpcm);
+}
+
+static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi, int use_fast, int use_754b) {
+    const AwaModelDesc *M = use_754b ? &MODEL_754B : &MODEL_2KB;
+    int D = M->D;
 #ifdef __m68k__
     struct iocs_time tg0 = _iocs_ontime();
 #endif
@@ -1014,30 +1293,31 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
 
     int i, d, j, k, t;
     for (i = 0; i < L; i++) {
-        const int16_t *ae = AWA_ART_EMB_Q12 + g_ids[i] * AWA_D;
+        const int16_t *ae = M->art_emb_q12 + g_ids[i] * D;
         const int16_t *pi = g_pros + i * AWA_N_PROS;
-        for (d = 0; d < AWA_D; d++) {
+        for (d = 0; d < D; d++) {
             int32_t s = (int32_t)ae[d] << 12;
-            for (j = 0; j < AWA_N_PROS; j++) s += (int32_t)pi[j] * (int32_t)AWA_PROS_PROJ_Q12[j * AWA_D + d];
-            g_h[i * AWA_D + d] = sat16(s >> 14);
+            for (j = 0; j < AWA_N_PROS; j++) s += (int32_t)pi[j] * (int32_t)M->pros_proj_q12[j * D + d];
+            g_h[i * D + d] = sat16(s >> 14);
         }
     }
-    rms_norm_q10(g_h, L, AWA_D);
-    run_stack_q10(g_h, L, AWA_D, AWA_EH, AWA_EK, 0, AWA_EL,
-                  AWA_EDW_Q12, AWA_EW1_CNT, AWA_EW1_SP, AWA_EW1_SC_Q14, AWA_EW2_CNT, AWA_EW2_SP, AWA_EW2_SC_Q14);
+    rms_norm_q10(g_h, L, D);
+    run_stack_q10(g_h, L, D, M->eh, M->ek, 0, M->el,
+                  M->gb_g_q12, M->gb_b_q12,
+                  M->edw_q12, M->ew1_cnt, M->ew1_sp, M->ew1_sc_q14, M->ew2_cnt, M->ew2_sp, M->ew2_sc_q14);
 
     int T = 0;
     for (i = 0; i < L; i++) {
-        int32_t d0 = (int32_t)AWA_BASE_DUR_Q12[g_ids[i]] << 10;
-        int32_t d1 = (int32_t)AWA_DURB1_Q12 << 10;
-        for (d = 0; d < AWA_D; d++) {
-            d0 += (int32_t)g_h[i * AWA_D + d] * (int32_t)AWA_DUR_W_Q12[d * 2];
-            d1 += (int32_t)g_h[i * AWA_D + d] * (int32_t)AWA_DUR_W_Q12[d * 2 + 1];
+        int32_t d0 = (int32_t)M->base_dur_q12[g_ids[i]] << 10;
+        int32_t d1 = (int32_t)M->durb1_q12 << 10;
+        for (d = 0; d < D; d++) {
+            d0 += (int32_t)g_h[i * D + d] * (int32_t)M->dur_w_q12[d * 2];
+            d1 += (int32_t)g_h[i * D + d] * (int32_t)M->dur_w_q12[d * 2 + 1];
         }
         int32_t p0 = 0, p1 = 0;
         for (j = 0; j < AWA_N_PROS; j++) {
-            p0 += (int32_t)g_pros[i * AWA_N_PROS + j] * (int32_t)AWA_DUR_LIN_Q12[j * 2];
-            p1 += (int32_t)g_pros[i * AWA_N_PROS + j] * (int32_t)AWA_DUR_LIN_Q12[j * 2 + 1];
+            p0 += (int32_t)g_pros[i * AWA_N_PROS + j] * (int32_t)M->dur_lin_q12[j * 2];
+            p1 += (int32_t)g_pros[i * AWA_N_PROS + j] * (int32_t)M->dur_lin_q12[j * 2 + 1];
         }
         d0 = (d0 >> 10) + (p0 >> 12);
         d1 = (d1 >> 10) + (p1 >> 12);
@@ -1069,22 +1349,23 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
             int32_t xp[4] = { rel, 4096 - rel, log_di_q12, edge * 512 };
             g_xr0[cur] = (int16_t)rel;
             g_xr1[cur] = (int16_t)(4096 - rel);
-            for (d = 0; d < AWA_D; d++) {
-                int32_t s = (int32_t)g_h[i * AWA_D + d] << 14;
-                for (k = 0; k < 4; k++) s += xp[k] * (int32_t)AWA_POS_Q12[k * AWA_D + d];
-                g_hd[cur * AWA_D + d] = sat16(s >> 14);
+            for (d = 0; d < D; d++) {
+                int32_t s = (int32_t)g_h[i * D + d] << 14;
+                for (k = 0; k < 4; k++) s += xp[k] * (int32_t)M->pos_q12[k * D + d];
+                g_hd[cur * D + d] = sat16(s >> 14);
             }
         }
     }
-    rms_norm_q10(g_hd, T, AWA_D);
-    run_stack_q10(g_hd, T, AWA_D, AWA_DH, AWA_DK, AWA_EL, AWA_DL,
-                  AWA_DDW_Q12, AWA_DW1_CNT, AWA_DW1_SP, AWA_DW1_SC_Q14, AWA_DW2_CNT, AWA_DW2_SP, AWA_DW2_SC_Q14);
+    rms_norm_q10(g_hd, T, D);
+    run_stack_q10(g_hd, T, D, M->dh, M->dk, M->el, M->dl,
+                  M->gb_g_q12, M->gb_b_q12,
+                  M->ddw_q12, M->dw1_cnt, M->dw1_sp, M->dw1_sc_q14, M->dw2_cnt, M->dw2_sp, M->dw2_sc_q14);
 
     for (i = 0; i < L; i++) {
         for (k = 0; k < 3; k++) {
             int32_t sp = 0, sh = 0;
-            for (j = 0; j < AWA_N_PROS; j++) sp += (int32_t)g_pros[i * AWA_N_PROS + j] * (int32_t)AWA_F0_LIN_Q12[j * 3 + k];
-            for (d = 0; d < AWA_D; d++) sh += (int32_t)g_h[i * AWA_D + d] * (int32_t)AWA_F0_H_Q12[d * 3 + k];
+            for (j = 0; j < AWA_N_PROS; j++) sp += (int32_t)g_pros[i * AWA_N_PROS + j] * (int32_t)M->f0_lin_q12[j * 3 + k];
+            for (d = 0; d < D; d++) sh += (int32_t)g_h[i * D + d] * (int32_t)M->f0_h_q12[d * 3 + k];
             g_f0_q[i * 3 + k] = sat16((sp >> 12) + (sh >> 10));
         }
     }
@@ -1100,11 +1381,11 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
         int32_t sm = 0;
         for (k = 0; k < 11; k++) {
             int s = t + k - 5;
-            if (s >= 0 && s < T) sm += (int32_t)g_f0_macro[s] * (int32_t)AWA_F0_KERN_Q14[k];
+            if (s >= 0 && s < T) sm += (int32_t)g_f0_macro[s] * (int32_t)M->f0_kern_q14[k];
         }
         int32_t fd = 0;
-        for (d = 0; d < AWA_D; d++) fd += (int32_t)g_hd[t * AWA_D + d] * (int32_t)AWA_F0_D_Q12[d];
-        g_f0[t] = sat16((sm >> 14) + (fd >> 10) + AWA_F0_BIAS_Q12);
+        for (d = 0; d < D; d++) fd += (int32_t)g_hd[t * D + d] * (int32_t)M->f0_d_q12[d];
+        g_f0[t] = sat16((sm >> 14) + (fd >> 10) + M->f0_bias_q12);
     }
 #ifdef __m68k__
     struct iocs_time td1 = _iocs_ontime();
@@ -1113,12 +1394,24 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
     struct iocs_time tv0 = td1;
 #endif
 
-    printf("Synthesizing %d frames (%d Hz)", T, out_sr);
+    printf("Synthesizing %d frames (%d Hz, %s, %s)", T, out_sr,
+           use_754b ? "754B" : "2KB", use_fast ? "Zero-FFT" : "HQ-FFT");
     fflush(stdout);
+
+    adpcm_init(&g_adpcm);
+    if (use_fast) {
+        vocode_zero_fft_15k(T, out_sr, M);
+#ifdef __m68k__
+        struct iocs_time tv1 = _iocs_ontime();
+        g_voc_cs = tv1.sec - tv0.sec;
+        if (g_voc_cs < 0) g_voc_cs += 8640000;
+#endif
+        printf(" done! (%lu ADPCM bytes)\n", (unsigned long)g_adpcm.out_bytes);
+        return T;
+    }
 
     /* ---------------- Direct 15.625 kHz Streaming Vocoder (256-pt H / 128-pt N) ---------------- */
     init_windows();
-    adpcm_init(&g_adpcm);
 
     static int16_t pulse_ring[256];
     static int16_t noise_ring[128];
@@ -1153,7 +1446,7 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
         if (t != last_t) {
             if ((t & 15) == 0 && t > last_t) { putchar('.'); fflush(stdout); }
             last_t = t;
-            const int16_t *hdt = g_hd + t * AWA_D;
+            const int16_t *hdt = g_hd + t * D;
 
             uint32_t ex_f0 = exp_q12_to_q16_fast(g_f0[t]);
             uint32_t hz_q8 = (ex_f0 >> 8) * 200UL;
@@ -1166,15 +1459,40 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi) {
             while (ti < LUT_PULSE_BANDS - 1 && h_int > ((int)LUT_PULSE_NH[ti] + (int)LUT_PULSE_NH[ti + 1]) / 2) ti++;
             ptbl = LUT_PULSE[ti];
 
-            int16_t zh0 = sat16((dot_i16_68k(hdt, AWA_OUT_V0_Q12, AWA_D) >> 12) + AWA_MCEP_MEAN_Q10[0]);
-            harm_active = (zh0 > -11776);
-            if (harm_active) {
-                compute_minphase_from_hd(hdt, AWA_WCEP_H_Q13, AWA_CMEAN_H_Q10, AWA_CBH15_LEN, 256, 1, hr_h, hi_h);
-            }
-            int16_t zn0 = sat16((dot_i16_68k(hdt, AWA_OUT_N0_Q12, AWA_D) >> 12) + AWA_MCEP_MEAN_Q10[AWA_CH]);
-            noise_active = (zn0 > -11264);
-            if (noise_active) {
-                compute_minphase_from_hd(hdt, AWA_WCEP_N_Q13, AWA_CMEAN_N_Q10, AWA_CBN15_LEN, 128, 0, hr_n, hi_n);
+            if (!use_754b) {
+                int16_t zh0 = sat16((dot_i16_68k(hdt, AWA_OUT_V0_Q12, AWA_D) >> 12) + AWA_MCEP_MEAN_Q10[0]);
+                harm_active = (zh0 > -11776);
+                if (harm_active) {
+                    compute_minphase_from_hd(hdt, AWA_WCEP_H_Q13, AWA_CMEAN_H_Q10, AWA_CBH15_LEN, 256, 1, hr_h, hi_h);
+                }
+                int16_t zn0 = sat16((dot_i16_68k(hdt, AWA_OUT_N0_Q12, AWA_D) >> 12) + AWA_MCEP_MEAN_Q10[AWA_CH]);
+                noise_active = (zn0 > -11264);
+                if (noise_active) {
+                    compute_minphase_from_hd(hdt, AWA_WCEP_N_Q13, AWA_CMEAN_N_Q10, AWA_CBN15_LEN, 128, 0, hr_n, hi_n);
+                }
+            } else {
+                static int16_t zh[32], zn[16];
+                int fid = g_ids[g_ix[t]];
+                for (k = 0; k < M->ch; k++) {
+                    int32_t s = 0;
+                    for (d = 0; d < D; d++) s += (int32_t)hdt[d] * (int32_t)M->out_v_q12[d * M->ch + k];
+                    zh[k] = sat16((s >> 12) + M->mcep_mean_q10[k] + M->prior_h_q10[fid * M->ch + k]);
+                }
+                harm_active = (zh[0] > -11776);
+                if (harm_active) {
+                    compute_minphase_from_z(zh, M->cbh15_q13, M->ch, AWA_CBH15_LEN, 256,
+                                            M->gphase_q12, M->n_phase, hr_h, hi_h);
+                }
+                for (k = 0; k < M->cn; k++) {
+                    int32_t s = 0;
+                    for (d = 0; d < D; d++) s += (int32_t)hdt[d] * (int32_t)M->out_n_q12[d * M->cn + k];
+                    zn[k] = sat16((s >> 12) + M->mcep_mean_q10[M->ch + k] + M->prior_n_q10[fid * M->cn + k]);
+                }
+                noise_active = (zn[0] > -11264);
+                if (noise_active) {
+                    compute_minphase_from_z(zn, M->cbn15_q13, M->cn, AWA_CBN15_LEN, 128,
+                                            NULL, 0, hr_n, hi_n);
+                }
             }
         }
 
@@ -1279,18 +1597,23 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("awa-tts for X68000 v1.2.0 (2KB neural TTS + switchable SJIS G2P)\n");
+    printf("awa-tts for X68000 v1.3.0 (2KB / 754B neural TTS + Zero-FFT & HQ-FFT)\n");
     printf("Usage: awa68k.x [options] [text]\n");
     printf("Options:\n");
+    printf("  -2kb      Use 2 KB K2FN model (default, highest quality)\n");
+    printf("  -754b     Use 754 B A5V2 model (ultra-fast decoder, ~3x lighter!)\n");
+    printf("  -hq       Use HQ 15.625 kHz Real-FFT vocoder (default)\n");
+    printf("  -fast     Use Zero-FFT wavetable + Biquad vocoder (5-6x faster voc!)\n");
     printf("  -awa      Use awa-g2p G2P (1,200 kanji + alnum, ultra-fast, default)\n");
-    printf("  -yomi     Use mame-yomi G2P (5,330 kanji, high accuracy, slower)\n");
+    printf("  -yomi     Use mame-yomi G2P (5,330 kanji, requires YOMI.DAT)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
     printf("  -10k      Output 10.417 kHz ADPCM (smaller buffer)\n");
     printf("  -help     Show this help message\n");
     printf("Examples:\n");
     printf("  awa68k.x\n");
-    printf("  awa68k.x -yomi <SJIS text>\n");
-    printf("  awa68k.x -10k <SJIS text>\n");
+    printf("  awa68k.x -fast <SJIS text>\n");
+    printf("  awa68k.x -754b -fast <SJIS text>\n");
+    printf("  awa68k.x -yomi -754b -fast <SJIS text>\n");
 }
 
 int main(int argc, char **argv) {
@@ -1298,6 +1621,8 @@ int main(int argc, char **argv) {
     int sr = 15625;
     int adpcm_mode = 0x0403;
     int use_yomi = 0;
+    int use_fast = 0;
+    int use_754b = 0;
 
     int i;
     for (i = 1; i < argc; i++) {
@@ -1315,16 +1640,26 @@ int main(int argc, char **argv) {
             use_yomi = 1;
         } else if (strcmp(argv[i], "-awa") == 0) {
             use_yomi = 0;
+        } else if (strcmp(argv[i], "-fast") == 0 || strcmp(argv[i], "-zerofft") == 0) {
+            use_fast = 1;
+        } else if (strcmp(argv[i], "-hq") == 0) {
+            use_fast = 0;
+        } else if (strcmp(argv[i], "-754b") == 0 || strcmp(argv[i], "-mini") == 0) {
+            use_754b = 1;
+        } else if (strcmp(argv[i], "-2kb") == 0) {
+            use_754b = 0;
         } else {
             text = argv[i];
         }
     }
 
-    printf("awa-tts for X68000 v1.2.0 (%s + FULL-ASM, %d Hz ADPCM)\n",
-           use_yomi ? "mame-yomi" : "awa-g2p", sr);
+    printf("awa-tts for X68000 v1.3.0 (%s + %s + %s, %d Hz ADPCM)\n",
+           use_754b ? "754B" : "2KB",
+           use_yomi ? "mame-yomi" : "awa-g2p",
+           use_fast ? "Zero-FFT" : "HQ-FFT", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
-    synthesize_awa_x68k(text, sr, use_yomi);
+    synthesize_awa_x68k(text, sr, use_yomi, use_fast, use_754b);
     struct iocs_time t1 = _iocs_ontime();
     int elapsed_cs = t1.sec - t0.sec;
     if (elapsed_cs < 0) elapsed_cs += 8640000;
@@ -1340,7 +1675,7 @@ int main(int argc, char **argv) {
     printf("Finished.\n");
 #else
     (void)adpcm_mode;
-    synthesize_awa_x68k(text, sr, use_yomi);
+    synthesize_awa_x68k(text, sr, use_yomi, use_fast, use_754b);
     FILE *fp = fopen("out_awa_x68k.pcm", "wb");
     if (fp) {
         fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
