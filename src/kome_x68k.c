@@ -1353,7 +1353,7 @@ static int has_sjis_bytes(const char *s) {
 }
 
 static void print_help(void) {
-    printf("kome-tts for X68000 v1.3.1 (15.8KB neural TTS + YOMI.DAT / fast DIC.DAT)\n");
+    printf("kome-tts for X68000 v1.3.2 (15.8KB neural TTS + YOMI.DAT / fast DIC.DAT)\n");
     printf("Usage: kome68k.x [options] [text|phonemes]\n");
     printf("Options:\n");
     printf("  -yomi     Use mame-yomi neural G2P (5,330 kanji, YOMI.DAT, default)\n");
@@ -1413,7 +1413,7 @@ int main(int argc, char **argv) {
 
     init_tables(sr);
     if (use_dic) dic_load(dic_path);
-    printf("kome-tts for X68000 v1.3.1 (%s + FULL-ASM, %d Hz ADPCM)\n",
+    printf("kome-tts for X68000 v1.3.2 (%s + FULL-ASM, %d Hz ADPCM)\n",
            use_dic ? (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p") : "mame-yomi", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
