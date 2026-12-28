@@ -1,6 +1,6 @@
 # kome-tts-retro
 
-超軽量日本語ニューラル音声合成モデル（**`kome-tts` 15.8 KB** / **`awa-tts` 2.0 KB & 754 B**）および日本語漢字 G2P（**`mame-yomi`** / **`awa-g2p`**）を、**浮動小数点・`<math.h>`・`malloc` ゼロ**の純 C ＋ MC68000 アセンブリへ移植し、**SHARP X68000（Human68k / 10 MHz MC68000 / OKI MSM6258V ADPCM）単体**で Shift-JIS 漢字かな混じり文をそのまま喋らせるプロジェクトです。
+超軽量日本語ニューラル音声合成モデル（**`kome-tts` 15.8 KB** / **`awa-tts` 2.0 KB・754 B・500 B**）および日本語漢字 G2P（**`mame-yomi`** / **`awa-g2p`**）を、**浮動小数点・`<math.h>`・`malloc` ゼロ**の純 C ＋ MC68000 アセンブリへ移植し、**SHARP X68000（Human68k / 10 MHz MC68000 / OKI MSM6258V ADPCM）単体**で Shift-JIS 漢字かな混じり文をそのまま喋らせるプロジェクトです。
 
 ## 特徴
 
@@ -21,7 +21,7 @@
 
 ## X68000 (Human68k) での使い方
 
-アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.3.3`**（`bin/awa68k_1.3.3.x` / `bin/kome68k_1.3.1.x` / 共有辞書 `bin/DIC.DAT`・`bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
+アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.4.1`**（`bin/awa68k_1.4.1.x` / `bin/kome68k_1.3.2.x` / 共有辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`・`bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
 
 > [!NOTE]
 > - **`DIC.DAT`（124.8 KB、推奨・FDD 対応オンディスク検索）**: SudachiDict（Apache-2.0）由来の **6,964 熟語・動詞活用＋3,758 単漢字** を収録した軽量外部辞書です。全読み込みせず **3 KB 静的キャッシュ＋オンディスク二分探索** で引くため実機 FDD でも高速に動作します（`awa68k.x` デフォルトおよび `kome68k.x -dic` で自動読み込み）。
@@ -43,6 +43,7 @@ C>awa68k.x
 |---|---|
 | `-2kb` | 2.0 KB `awa-voice-2kb.k2fn` モデルを使用（デフォルト、高音質） |
 | `-754b` | 754 B `awa-voice-754b.a5v2` モデルを使用（`-mini` も可、**Decoder 2.4× 高速**） |
+| `-500b` | 500 B `awa-voice-500b.a5hf` モデルを使用（`-hf` も可、Tied-Sign Hopfield FFN・フロッピー 1 セクタ未満！） |
 | `-hq` | 15.625 kHz Real-FFT 最小位相ボコーダを使用（デフォルト、高音質） |
 | `-fast` | Tier 2 Zero-FFT Wavetable ＋ 2バンド Biquad ボコーダ（`-zerofft` も可、**Vocoder 約4× 高速**） |
 | `-awa` | `awa-g2p`（＋ `DIC.DAT` 自動読み込み）を使用（デフォルト） |
@@ -112,6 +113,7 @@ C>kome68k.x
 | `awa68k.x` (`v1.3.1`, `-hq` 2KB + HQ-FFT) | 177 | 0.02s | 7.84s | 22.97s | **30.84s** |
 | `awa68k.x` (`v1.3.1`, `-754b -hq` 754B + HQ-FFT) | 168 | 0.01s | **3.26s** | 22.14s | **25.42s** |
 | `awa68k.x` (`v1.3.1`, `-fast` 2KB + Zero-FFT) | 177 | 0.01s | 7.85s | **5.95s** | **13.82s** |
+| `awa68k.x` (`v1.4.1`, `-500b -fast` 500B + Zero-FFT) | 179 | **0.05s** | **3.24s** | 6.16s | **9.46s** |
 | `awa68k.x` (`v1.3.1`, **`-754b -fast`** 754B + Zero-FFT) | 168 | **0.02s** | **3.26s** | **5.44s** | **8.73s** |
 
 ---
