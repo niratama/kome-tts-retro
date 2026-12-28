@@ -20,7 +20,7 @@
 
 ## X68000 (Human68k) での使い方
 
-アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.2.0`**（`bin/kome68k_1.2.0.x` / `bin/awa68k_1.2.0.x` / 共有辞書 `bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
+アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.2.1`**（`bin/kome68k_1.2.1.x` / `bin/awa68k_1.2.0.x` / 共有辞書 `bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
 
 > [!NOTE]
 > `v1.2.0` より `mame-yomi` 辞書（310 KB）を外部ファイル **`YOMI.DAT`**（MC68000 ビッグエンディアンネイティブ形式）へ分離し、`kome68k.x`（119.6 KB）と `awa68k.x`（148.3 KB）で共有する構成にしました。`kome68k.x` の日本語入力や `awa68k.x -yomi` を使う場合は、同じディレクトリに `YOMI.DAT` を配置してください（`awa68k.x -awa` のみ使う場合は不要です）。
@@ -90,7 +90,7 @@ C>kome68k.x
 | `awa68k.x` (`v1.0.0`, `-yomi` 32-bit ASM) | 457.7 KB | 177 | 34.15s | 23.07s | 66.01s | 123.24s |
 | `awa68k.x` (**`v1.1.0`**, `-yomi` 16-bit ASM + 全FFT ASM) | 456.3 KB | 177 | **22.27s** | **23.00s** | **58.09s** | **103.37s** |
 | `awa68k.x` (**`v1.1.0`**, `-awa` + 全FFT ASM) | 456.3 KB | 177 | **0.04s** | **23.00s** | **58.09s** | **81.14s** |
-| *(参考: 25 MHz 動作)* `awa68k.x -awa` / `-yomi` / `kome68k.x` | 148 / 120 KB + `YOMI.DAT` | 177 / 187 | 0.01s / 8.81s | 9.11s / 22.33s | 22.99s / 18.49s | **32.12s / 40.92s / 53.15s** |
+| *(参考: 25 MHz 動作, `v1.2.1`)* `awa68k.x -awa` / `-yomi` / `kome68k.x` | 148 / 124 KB + `YOMI.DAT` | 177 / 187 | 0.02s / 8.96s | 9.10s / 22.30s | 22.99s / 18.46s | **32.12s / 41.06s / 51.36s** |
 
 ---
 
