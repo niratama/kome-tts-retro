@@ -21,10 +21,10 @@
 
 ## X68000 (Human68k) での使い方
 
-アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.3.2`**（`bin/awa68k_1.3.2.x` / `bin/kome68k_1.3.0.x` / 共有辞書 `bin/DIC.DAT`・`bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
+アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.3.3`**（`bin/awa68k_1.3.3.x` / `bin/kome68k_1.3.1.x` / 共有辞書 `bin/DIC.DAT`・`bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
 
 > [!NOTE]
-> - **`DIC.DAT`（329 KB、推奨・超高速）**: SudachiDict（Apache-2.0）由来の **21,896 熟語・動詞活用＋3,758 単漢字** を収録した外部拡張辞書です。同じディレクトリに置くと `awa68k.x`（デフォルト）および `kome68k.x -dic` で自動読み込みされ、「仕事納め」「箸を拾った」等も **0.05 秒（10 MHz）** で読み上げます（`mame-yomi` 比約 500 倍高速）。
+> - **`DIC.DAT`（124.8 KB、推奨・FDD 対応オンディスク検索）**: SudachiDict（Apache-2.0）由来の **6,964 熟語・動詞活用＋3,758 単漢字** を収録した軽量外部辞書です。全読み込みせず **3 KB 静的キャッシュ＋オンディスク二分探索** で引くため実機 FDD でも高速に動作します（`awa68k.x` デフォルトおよび `kome68k.x -dic` で自動読み込み）。
 > - **`YOMI.DAT`（310 KB、高精度ニューラル G2P）**: `mame-yomi`（5,330 漢字）用の外部辞書です。`kome68k.x`（デフォルト）や `awa68k.x -yomi` を使う場合に配置してください。
 
 ### `awa68k.x`（2 KB / 754 B 切替式モデル＋Zero-FFT / HQ-FFT ボコーダ＋切替式 G2P）

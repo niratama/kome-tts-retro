@@ -1688,7 +1688,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("awa-tts for X68000 v1.3.2 (2KB / 754B neural TTS + Zero-FFT-ASM & DIC.DAT)\n");
+    printf("awa-tts for X68000 v1.3.3 (2KB / 754B neural TTS + Zero-FFT-ASM & DIC.DAT)\n");
     printf("Usage: awa68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -2kb      Use 2 KB K2FN model (default, highest quality)\n");
@@ -1745,7 +1745,7 @@ int main(int argc, char **argv) {
     }
 
     if (!use_yomi) dic_load("DIC.DAT");
-    printf("awa-tts for X68000 v1.3.2 (%s + %s + %s, %d Hz ADPCM)\n",
+    printf("awa-tts for X68000 v1.3.3 (%s + %s + %s, %d Hz ADPCM)\n",
            use_754b ? "754B" : "2KB",
            use_yomi ? "mame-yomi" : (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p"),
            use_fast ? "Zero-FFT" : "HQ-FFT", sr);
