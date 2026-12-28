@@ -1,45 +1,51 @@
 # kome-tts-retro
 
-超軽量日本語ニューラル音声合成モデル（**`kome-tts` 15.8 KB** / **`awa-tts` 2.0 KB**）および日本語漢字 G2P（**`mame-yomi`** / **`awa-g2p`**）を、**浮動小数点・`<math.h>`・`malloc` ゼロ**の純 C ＋ MC68000 アセンブリへ移植し、**SHARP X68000（Human68k / 10 MHz MC68000 / OKI MSM6258V ADPCM）単体**で Shift-JIS 漢字かな混じり文をそのまま喋らせるプロジェクトです。
+超軽量日本語ニューラル音声合成モデル（**`kome-tts` 15.8 KB** / **`awa-tts` 2.0 KB & 754 B**）および日本語漢字 G2P（**`mame-yomi`** / **`awa-g2p`**）を、**浮動小数点・`<math.h>`・`malloc` ゼロ**の純 C ＋ MC68000 アセンブリへ移植し、**SHARP X68000（Human68k / 10 MHz MC68000 / OKI MSM6258V ADPCM）単体**で Shift-JIS 漢字かな混じり文をそのまま喋らせるプロジェクトです。
 
 ## 特徴
 
 - **X68000 単体で漢字かな混じり文をオフライン音声合成**: Human68k のコマンドラインから Shift-JIS の日本語を直接入力し、内蔵 ADPCM（15.625 kHz / 10.417 kHz）で再生します。
 - **2 つの実行ファイルを収録**:
   - **`kome68k.x`**（`kome-min.tts` 15.8 KB ＋ `mame-yomi` 5,330 漢字 G2P）
-  - **`awa68k.x`**（`awa-voice-2kb` 2.0 KB ＋ `awa-g2p` 1,200 漢字・英数 G2P / `-yomi` で `mame-yomi` へ切替可能）
+  - **`awa68k.x`**（`awa-voice-2kb` 2.0 KB / **`awa-voice-754b` 754 B** 切替式 ＋ **HQ Real-FFT / Tier 2 Zero-FFT ボコーダ**切替式 ＋ `awa-g2p` / `mame-yomi` 切替式）
 - **Unicode 変換テーブルゼロの Shift-JIS ネイティブ設計**: ビルド時に辞書キーを CP932 へ事前変換し、実行時の文字コード変換コストを排除。
-- **MC68000 特化最適化（音質トレードオフなし）**:
+- **MC68000 特化最適化**:
   - レジスタ常駐 3-bit / 2-bit 行列ベクトル積 ASM（乗算命令 `MULS.W` ゼロ）
-  - スパース ConvNeXt 68k ASM（`awa-tts` の非ゼロ重み 31% のみ計算）
-  - Real-FFT / Inverse Real-FFT ＋ 68k バタフライ ASM（`ADD.L` + `SWAP` による高速 `>> 15`）
-  - Mel-DCT → 最小位相ケプストラム直接射影（IFFT を丸ごと削除）＋ 15.625 kHz 直接 256-pt/128-pt ボコーダ
+  - スパース ConvNeXt 68k ASM（`awa-tts` 2KB の非ゼロ重み 31%・754B の非ゼロ重み 10〜12% のみ計算）
+  - **Tier 2 Zero-FFT ボコーダ（`-fast`）**: 64サンプル Wavetable 68k ASM 合成 ＋ 2バンド RBJ Biquad ＋ 32-bit LFSR（FFT 完全廃止、**10 MHz で 22.04 秒 / 25 MHz で 8.73 秒**）
+  - Real-FFT / Inverse Real-FFT ＋ 68k バタフライ ASM（`-hq`、音質重視モード）
+  - Mel-DCT → 最小位相ケプストラム直接射影 ＋ 15.625 kHz 直接 256-pt/128-pt ボコーダ
   - Dirichlet パルス／ガウスノイズ事前計算 LUT、無音フレームスキップ
 
 ---
 
 ## X68000 (Human68k) での使い方
 
-アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.2.1`**（`bin/kome68k_1.2.1.x` / `bin/awa68k_1.2.0.x` / 共有辞書 `bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
+アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.3.1`**（`bin/awa68k_1.3.1.x` / `bin/kome68k_1.2.1.x` / 共有辞書 `bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
 
 > [!NOTE]
-> `v1.2.0` より `mame-yomi` 辞書（310 KB）を外部ファイル **`YOMI.DAT`**（MC68000 ビッグエンディアンネイティブ形式）へ分離し、`kome68k.x`（119.6 KB）と `awa68k.x`（148.3 KB）で共有する構成にしました。`kome68k.x` の日本語入力や `awa68k.x -yomi` を使う場合は、同じディレクトリに `YOMI.DAT` を配置してください（`awa68k.x -awa` のみ使う場合は不要です）。
+> `v1.2.0` より `mame-yomi` 辞書（310 KB）を外部ファイル **`YOMI.DAT`**（MC68000 ビッグエンディアンネイティブ形式）へ分離し、`kome68k.x`（123.6 KB）と `awa68k.x`（170.7 KB）で共有する構成にしています。`kome68k.x` の日本語入力や `awa68k.x -yomi` を使う場合は、同じディレクトリに `YOMI.DAT` を配置してください（`awa68k.x -awa` のみ使う場合は不要です）。
 
-### `awa68k.x`（2 KB 音声モデル＋切替式 G2P）
+### `awa68k.x`（2 KB / 754 B 切替式モデル＋Zero-FFT / HQ-FFT ボコーダ＋切替式 G2P）
 
 ```text
 C>awa68k.x -help
 C>awa68k.x おはようございます。今日もいい天気ですね。
-C>awa68k.x awa-ttsは2.0KBの日本語TTSです。
-C>awa68k.x -yomi 明日は仕事納めです
+C>awa68k.x -fast 明日は仕事おさめです
+C>awa68k.x -754b -fast 明日は仕事おさめです
+C>awa68k.x -yomi -754b -fast 明日は仕事納めです
 C>awa68k.x -10k 今日はいい天気ですね。
 C>awa68k.x
 ```
 
 | オプション | 説明 |
 |---|---|
-| `-awa` | `awa-g2p` を使用（1,200 漢字＋数字・英字対応、**超高速 0.05 秒**、デフォルト） |
-| `-yomi` | `mame-yomi` を使用（5,330 漢字フル対応、高精度、`awa-v7` で 68k ASM 高速化済み） |
+| `-2kb` | 2.0 KB `awa-voice-2kb.k2fn` モデルを使用（デフォルト、高音質） |
+| `-754b` | 754 B `awa-voice-754b.a5v2` モデルを使用（`-mini` も可、**Decoder 2.4× 高速**） |
+| `-hq` | 15.625 kHz Real-FFT 最小位相ボコーダを使用（デフォルト、高音質） |
+| `-fast` | Tier 2 Zero-FFT Wavetable ＋ 2バンド Biquad ボコーダ（`-zerofft` も可、**Vocoder 約4× 高速**） |
+| `-awa` | `awa-g2p` を使用（1,200 漢字＋数字・英字対応、**超高速 0.04 秒**、デフォルト） |
+| `-yomi` | `mame-yomi` を使用（5,330 漢字フル対応、要 `YOMI.DAT`） |
 | `-15k` | 15.625 kHz ADPCM 出力（デフォルト） |
 | `-10k` | 10.417 kHz ADPCM 出力（バッファ節約） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
@@ -81,16 +87,27 @@ C>kome68k.x
 
 ### 2. 日本語 Shift-JIS 入力比較（「明日は仕事納めです」／「明日は仕事おさめです」）
 
-| 実行ファイル | サイズ | フレーム | G2P | Decoder | Vocoder | 合計 |
+#### 10 MHz（初代 X68000 相当）
+
+| 実行ファイル / モード | サイズ | フレーム | G2P | Decoder | Vocoder | 合計 |
 |---|---:|---:|---:|---:|---:|---:|
 | `kome68k.x` (`v10`, `mame-yomi` C版) | 427.6 KB | 187 | 45.02s | 56.33s | 46.78s | 157.04s |
-| `kome68k.x` (`v1.0.0`, 32-bit `yomi` ASM) | 427.4 KB | 187 | 34.09s | 56.28s | 46.77s | 146.10s |
-| `kome68k.x` (**`v1.1.0`**, 16-bit `yomi` ASM) | **427.0 KB** | 187 | **22.26s** | 56.40s | **46.70s** | **134.27s** |
-| `awa68k.x` (`awa-v4`, 24 kHz 512-pt) | 139.4 KB | 155 | **0.03s** | **20.21s** | 106.30s | 126.55s |
-| `awa68k.x` (`v1.0.0`, `-yomi` 32-bit ASM) | 457.7 KB | 177 | 34.15s | 23.07s | 66.01s | 123.24s |
-| `awa68k.x` (**`v1.1.0`**, `-yomi` 16-bit ASM + 全FFT ASM) | 456.3 KB | 177 | **22.27s** | **23.00s** | **58.09s** | **103.37s** |
-| `awa68k.x` (**`v1.1.0`**, `-awa` + 全FFT ASM) | 456.3 KB | 177 | **0.04s** | **23.00s** | **58.09s** | **81.14s** |
-| *(参考: 25 MHz 動作, `v1.2.1`)* `awa68k.x -awa` / `-yomi` / `kome68k.x` | 148 / 124 KB + `YOMI.DAT` | 177 / 187 | 0.02s / 8.96s | 9.10s / 22.30s | 22.99s / 18.46s | **32.12s / 41.06s / 51.36s** |
+| `kome68k.x` (**`v1.2.1`**, 外部 `YOMI.DAT` + ASM) | **123.6 KB** | 187 | **22.64s** | 56.24s | **46.67s** | **129.76s** |
+| `awa68k.x` (`v1.2.0`, `-yomi` + HQ-FFT) | 148.3 KB | 177 | 22.64s | 23.00s | 58.09s | 103.74s |
+| `awa68k.x` (**`v1.3.1`**, `-hq` 2KB + HQ-FFT) | 170.7 KB | 177 | 0.05s | 19.81s | 58.03s | **77.91s** |
+| `awa68k.x` (**`v1.3.1`**, `-754b -hq` 754B + HQ-FFT) | 170.7 KB | 168 | 0.05s | **8.22s** | 55.94s | **64.22s** |
+| `awa68k.x` (**`v1.3.1`**, `-fast` 2KB + Zero-FFT) | 170.7 KB | 177 | 0.04s | 19.82s | **15.04s** | **34.91s** |
+| `awa68k.x` (**`v1.3.1`**, **`-754b -fast`** 754B + Zero-FFT) | 170.7 KB | 168 | **0.04s** | **8.23s** | **13.76s** | **22.04s** |
+
+#### 25 MHz（X68000 XVI / Z 相当）
+
+| 実行ファイル / モード | フレーム | G2P | Decoder | Vocoder | 合計 |
+|---|---:|---:|---:|---:|---:|
+| `kome68k.x` (`v1.2.1`) | 187 | 8.96s | 22.30s | 18.46s | **51.36s** |
+| `awa68k.x` (`v1.3.1`, `-hq` 2KB + HQ-FFT) | 177 | 0.02s | 7.84s | 22.97s | **30.84s** |
+| `awa68k.x` (`v1.3.1`, `-754b -hq` 754B + HQ-FFT) | 168 | 0.01s | **3.26s** | 22.14s | **25.42s** |
+| `awa68k.x` (`v1.3.1`, `-fast` 2KB + Zero-FFT) | 177 | 0.01s | 7.85s | **5.95s** | **13.82s** |
+| `awa68k.x` (`v1.3.1`, **`-754b -fast`** 754B + Zero-FFT) | 168 | **0.02s** | **3.26s** | **5.44s** | **8.73s** |
 
 ---
 
@@ -167,4 +184,4 @@ python awa/tools/verify_awa.py --x68k test
 
 - **[kome-tts](https://git.satoru.net/kome-tts/)** — `kome-min.tts`（Apache-2.0）
 - **[mame-tts](https://github.com/shunmoridev/mame-tts)** — `mame-yomi`（Apache-2.0）
-- **[awa-tts](https://github.com/sizumita/awa-tts)** — `awa-voice-2kb.k2fn` / `awa-g2p.ag2u`（Apache-2.0）
+- **[awa-tts](https://github.com/sizumita/awa-tts)** — `awa-voice-2kb.k2fn` / `awa-voice-754b.a5v2` / `awa-g2p.ag2u`（Apache-2.0）
