@@ -267,6 +267,108 @@ def main():
 
     print(f"Wrote {OUT_H} ({total_bytes:,} bytes = {total_bytes/1024:.2f} KB)")
 
+    # ---- Also emit external MC68000-native big-endian YOMI.DAT + tiny src/yomi_layout.h ----
+    OUT_DAT = os.path.join(ROOT, "YOMI.DAT")
+    OUT_LAY = os.path.join(ROOT, "src", "yomi_layout.h")
+    blob = bytearray()
+    offsets = {}
+
+    def align2():
+        if len(blob) & 1:
+            blob.append(0)
+
+    # 8-byte header: "YOMI" + uint32 total_size (patched at end)
+    blob.extend(b"YOMI\x00\x00\x00\x00")
+
+    # 1. YOMI_CHARS (5330 * 10 bytes, big-endian >HHHHBB)
+    align2()
+    offsets["YOMI_CHARS"] = len(blob)
+    for e in entries:
+        blob.extend(struct.pack(">HHHHBB", e[0], e[1], e[2], e[3], e[4], 0))
+
+    # 2. All 16-bit arrays contiguously (so little-endian host can bswap16 in one range!)
+    align2()
+    u16_start = len(blob)
+
+    def pack_u16(name, arr):
+        align2()
+        offsets[name] = len(blob)
+        for v in arr:
+            blob.extend(struct.pack(">H", v & 0xFFFF))
+
+    def pack_i16(name, arr):
+        align2()
+        offsets[name] = len(blob)
+        for v in arr:
+            blob.extend(struct.pack(">h", v))
+
+    pack_u16("YOMI_READ_OFFS", read_offs)
+    pack_u16("YOMI_MEM", mem_vals)
+    for name in ["emb", "pe", "up", "out", "acc", "w1.0", "w2.0", "w1.1", "w2.1"]:
+        cname = "YOMI_" + name.replace(".", "_").upper()
+        sc = load_scales(S, h, name)
+        sc_q12 = [clamp_i16(s * 2048.0) for s in sc]
+        pack_i16(cname + "_S", sc_q12)
+    pack_i16("YOMI_DW0", dw_tables["dw.0"])
+    pack_i16("YOMI_DW1", dw_tables["dw.1"])
+    pack_i16("YOMI_G", gb_tables["g"])
+    pack_i16("YOMI_B", gb_tables["b"])
+    u16_end = len(blob)
+
+    # 3. All 8-bit arrays
+    def pack_u8(name, arr):
+        offsets[name] = len(blob)
+        blob.extend(bytes(x & 0xFF for x in arr))
+
+    pack_u8("YOMI_KANA_POOL", list(kana_pool))
+    pack_u8("YOMI_BIAS_Q2", [x & 0xFF for x in bias_q4_i8])
+    for name in ["emb", "pe", "up", "out", "acc", "w1.0", "w2.0", "w1.1", "w2.1"]:
+        cname = "YOMI_" + name.replace(".", "_").upper()
+        pack_u8(cname + "_Q", list(S[name]))
+
+    align2()
+    dat_size = len(blob)
+    struct.pack_into(">I", blob, 4, dat_size)
+
+    with open(OUT_DAT, "wb") as f:
+        f.write(blob)
+    bin_dat = os.path.join(ROOT, "bin", "YOMI.DAT")
+    os.makedirs(os.path.dirname(bin_dat), exist_ok=True)
+    with open(bin_dat, "wb") as f:
+        f.write(blob)
+
+    with open(OUT_LAY, "w", encoding="utf-8", newline="\n") as f:
+        f.write("/* Auto-generated layout header for external YOMI.DAT (MC68000 big-endian native) */\n")
+        f.write("#ifndef YOMI_LAYOUT_H\n#define YOMI_LAYOUT_H\n#include <stdint.h>\n\n")
+        f.write(f"#define YOMI_DE       {h['emb'][0][1]}\n")
+        f.write(f"#define YOMI_D        {h['up'][0][1]}\n")
+        f.write(f"#define YOMI_DX       {h['w1.0'][0][1]}\n")
+        f.write(f"#define YOMI_DO       {h['out'][0][1]}\n")
+        f.write(f"#define YOMI_LOOPS    {h['loops']}\n")
+        f.write(f"#define YOMI_NCHARS   {len(entries)}\n")
+        f.write(f"#define YOMI_TH_Q8    {int(round(h['th'] * 256.0))}\n")
+        f.write(f"#define YOMI_MEM_SEED {mem_cfg[0]}\n")
+        f.write(f"#define YOMI_MEM_SEG  {mem_cfg[1]}\n")
+        f.write(f"#define YOMI_MEM_CNT  {mem_cfg[2]}\n")
+        f.write(f"#define YOMI_MEM_FP   {mem_cfg[4]}\n")
+        f.write(f"#define YOMI_DAT_SIZE {dat_size}\n")
+        f.write(f"#define YOMI_U16_START {u16_start}\n")
+        f.write(f"#define YOMI_U16_END   {u16_end}\n\n")
+        f.write("static const int16_t YOMI_AB_Q10[9] = { " + ", ".join(str(x) for x in ab_q10) + " };\n\n")
+        f.write("typedef struct {\n")
+        f.write("    uint16_t sjis;\n")
+        f.write("    uint16_t id;\n")
+        f.write("    uint16_t r_off;\n")
+        f.write("    uint16_t pe_off;\n")
+        f.write("    uint8_t  nr;\n")
+        f.write("    uint8_t  pad;\n")
+        f.write("} YomiChar;\n\n")
+        for k, v in offsets.items():
+            f.write(f"#define OFF_{k:15s} {v}\n")
+        f.write("\n#endif /* YOMI_LAYOUT_H */\n")
+
+    print(f"Wrote {OUT_DAT} ({dat_size:,} bytes = {dat_size/1024:.2f} KB) and {OUT_LAY}")
+
 
 if __name__ == "__main__":
     main()

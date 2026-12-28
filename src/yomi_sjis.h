@@ -10,8 +10,76 @@
 #define YOMI_SJIS_H
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
-#include "yomi_data.h"
+#include "yomi_layout.h"
+
+/* External YOMI.DAT buffer in .bss (0 bytes in .x executable on disk!) */
+static uint8_t g_yomi_blob[YOMI_DAT_SIZE];
+static int g_yomi_loaded = 0;
+
+#define YOMI_CHARS     ((const YomiChar *)(g_yomi_blob + OFF_YOMI_CHARS))
+#define YOMI_READ_OFFS ((const uint16_t *)(g_yomi_blob + OFF_YOMI_READ_OFFS))
+#define YOMI_MEM       ((const uint16_t *)(g_yomi_blob + OFF_YOMI_MEM))
+#define YOMI_EMB_S     ((const int16_t  *)(g_yomi_blob + OFF_YOMI_EMB_S))
+#define YOMI_PE_S      ((const int16_t  *)(g_yomi_blob + OFF_YOMI_PE_S))
+#define YOMI_UP_S      ((const int16_t  *)(g_yomi_blob + OFF_YOMI_UP_S))
+#define YOMI_OUT_S     ((const int16_t  *)(g_yomi_blob + OFF_YOMI_OUT_S))
+#define YOMI_ACC_S     ((const int16_t  *)(g_yomi_blob + OFF_YOMI_ACC_S))
+#define YOMI_W1_0_S    ((const int16_t  *)(g_yomi_blob + OFF_YOMI_W1_0_S))
+#define YOMI_W2_0_S    ((const int16_t  *)(g_yomi_blob + OFF_YOMI_W2_0_S))
+#define YOMI_W1_1_S    ((const int16_t  *)(g_yomi_blob + OFF_YOMI_W1_1_S))
+#define YOMI_W2_1_S    ((const int16_t  *)(g_yomi_blob + OFF_YOMI_W2_1_S))
+#define YOMI_DW0       ((const int16_t  *)(g_yomi_blob + OFF_YOMI_DW0))
+#define YOMI_DW1       ((const int16_t  *)(g_yomi_blob + OFF_YOMI_DW1))
+#define YOMI_G         ((const int16_t  *)(g_yomi_blob + OFF_YOMI_G))
+#define YOMI_B         ((const int16_t  *)(g_yomi_blob + OFF_YOMI_B))
+#define YOMI_KANA_POOL ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_KANA_POOL))
+#define YOMI_BIAS_Q2   ((const int8_t   *)(g_yomi_blob + OFF_YOMI_BIAS_Q2))
+#define YOMI_EMB_Q     ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_EMB_Q))
+#define YOMI_PE_Q      ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_PE_Q))
+#define YOMI_UP_Q      ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_UP_Q))
+#define YOMI_OUT_Q     ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_OUT_Q))
+#define YOMI_ACC_Q     ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_ACC_Q))
+#define YOMI_W1_0_Q    ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_W1_0_Q))
+#define YOMI_W2_0_Q    ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_W2_0_Q))
+#define YOMI_W1_1_Q    ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_W1_1_Q))
+#define YOMI_W2_1_Q    ((const uint8_t  *)(g_yomi_blob + OFF_YOMI_W2_1_Q))
+
+static int yomi_ensure_loaded(void) {
+    if (g_yomi_loaded) return 1;
+    static const char *PATHS[] = { "YOMI.DAT", "yomi.dat", "bin/YOMI.DAT" };
+    FILE *fp = NULL;
+    for (int i = 0; i < 3 && !fp; i++) fp = fopen(PATHS[i], "rb");
+    if (!fp) {
+        printf("\nError: YOMI.DAT not found! Place YOMI.DAT in the current directory.\n");
+        return 0;
+    }
+    size_t nr = fread(g_yomi_blob, 1, YOMI_DAT_SIZE, fp);
+    fclose(fp);
+    if (nr != YOMI_DAT_SIZE || memcmp(g_yomi_blob, "YOMI", 4) != 0) {
+        printf("\nError: Invalid YOMI.DAT (expected %d bytes).\n", YOMI_DAT_SIZE);
+        return 0;
+    }
+#ifndef __m68k__
+    /* Host is little-endian: byte-swap big-endian 16-bit fields once on load */
+    {
+        uint8_t *p = g_yomi_blob + OFF_YOMI_CHARS;
+        for (int i = 0; i < YOMI_NCHARS; i++, p += 10) {
+            for (int f = 0; f < 8; f += 2) {
+                uint8_t t = p[f]; p[f] = p[f + 1]; p[f + 1] = t;
+            }
+        }
+        for (int off = YOMI_U16_START; off < YOMI_U16_END; off += 2) {
+            uint8_t t = g_yomi_blob[off];
+            g_yomi_blob[off] = g_yomi_blob[off + 1];
+            g_yomi_blob[off + 1] = t;
+        }
+    }
+#endif
+    g_yomi_loaded = 1;
+    return 1;
+}
 
 #define YOMI_MAX_CHARS 64
 
@@ -507,6 +575,8 @@ static int mora_to_syms(uint8_t k1, uint8_t k2, int prev_vowel, int *out_syms) {
 static int yomi_sjis_to_phonemes(
     const char *sjis_str, int *out_ids, int *out_pitch, int max_tok
 ) {
+    if (!yomi_ensure_loaded()) return 0;
+
     /* 1. Parse Shift-JIS bytes into characters */
     uint16_t chars[YOMI_MAX_CHARS];
     const YomiChar *ents[YOMI_MAX_CHARS];
