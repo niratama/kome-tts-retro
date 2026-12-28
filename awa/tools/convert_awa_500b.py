@@ -261,18 +261,18 @@ def main():
 
     w1_cnt, w1_sp = build_sparse_q(q['w1'], D, H)
 
-    # Quantize folded w2 (H x D) per-output-column to int8 [-127..127] so it reuses run_stack_q10!
+    # Quantize folded w2 (H x D) per-output-column to 5-bit [-15..15] (matches run_stack_q10 headroom!)
     w2_f = t['w2']
     w2_cnt, w2_sp, w2_sc_vec = [], [], []
     for d in range(D):
         col = [w2_f[j * D + d] for j in range(H)]
         mx = max((abs(v) for v in col), default=0.0)
-        s = (mx / 127.0) if mx > 1e-9 else 1.0
+        s = (mx / 15.0) if mx > 1e-9 else 0.0
         w2_sc_vec.append(s)
         c_nz = 0
         for j in range(H):
             qw = int(round(col[j] / s)) if mx > 1e-9 else 0
-            qw = max(-127, min(127, qw))
+            qw = max(-15, min(15, qw))
             if qw != 0:
                 w2_sp.append(j * 2)
                 w2_sp.append(qw)

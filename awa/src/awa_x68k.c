@@ -509,7 +509,7 @@ static inline int16_t mul_q15_68k(int16_t a, int16_t b) {
 static inline uint32_t udiv_D_68k(uint32_t s, int D) {
     if (D == 16) return s >> 4;
 #ifdef __m68k__
-    if (s < 1441770UL) { /* 65535 * 22: fits in 16-bit DIVU.W */
+    if (s < 900000UL) { /* fits in 16-bit DIVU.W for any D >= 14 (65535 * 14 = 917490) */
         uint32_t q = s;
         uint16_t d = (uint16_t)D;
         __asm__ ("divu.w %1,%0" : "+d" (q) : "dm" (d) : "cc");
@@ -1747,7 +1747,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("awa-tts for X68000 v1.4.0 (2KB / 754B / 500B neural TTS + Zero-FFT-ASM & DIC.DAT)\n");
+    printf("awa-tts for X68000 v1.4.1 (2KB / 754B / 500B neural TTS + Zero-FFT-ASM & DIC.DAT)\n");
     printf("Usage: awa68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -2kb      Use 2 KB K2FN model (default, highest quality)\n");
@@ -1812,7 +1812,7 @@ int main(int argc, char **argv) {
     }
 
     if (!use_yomi) dic_load(dic_path);
-    printf("awa-tts for X68000 v1.4.0 (%s + %s + %s, %d Hz ADPCM)\n",
+    printf("awa-tts for X68000 v1.4.1 (%s + %s + %s, %d Hz ADPCM)\n",
            (model_sel == 2) ? "500B" : (model_sel == 1 ? "754B" : "2KB"),
            use_yomi ? "mame-yomi" : (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p"),
            use_fast ? "Zero-FFT" : "HQ-FFT", sr);
