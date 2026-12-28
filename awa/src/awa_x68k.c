@@ -15,6 +15,7 @@
 #include "awa_model_fixed.h"
 #include "awa_model_x68k.h"
 #include "awa_model_754b.h"
+#include "awa_model_500b.h"
 #include "awa_g2p_sjis.h"
 #include "../../src/dic_g2p_sjis.h"
 #include "../../src/yomi_sjis.h"
@@ -1058,6 +1059,7 @@ typedef struct {
     int16_t        dw1_sc_q14;
     const int16_t *prior_h_q10, *prior_n_q10;
     const int16_t *cbh15_q13, *cbn15_q13;
+    int            coart_prior;
 } AwaModelDesc;
 
 static const AwaModelDesc MODEL_2KB = {
@@ -1069,7 +1071,7 @@ static const AwaModelDesc MODEL_2KB = {
     AWA_OUT_V_Q12, AWA_OUT_N_Q12, AWA_MCEP_MEAN_Q10, AWA_GPHASE_Q12,
     AWA_EDW_Q12, AWA_EW2_SC_Q14, AWA_EW1_CNT, AWA_EW2_CNT, AWA_EW1_SP, AWA_EW2_SP, AWA_EW1_SC_Q14,
     AWA_DDW_Q12, AWA_DW2_SC_Q14, AWA_DW1_CNT, AWA_DW2_CNT, AWA_DW1_SP, AWA_DW2_SP, AWA_DW1_SC_Q14,
-    NULL, NULL, NULL, NULL
+    NULL, NULL, NULL, NULL, 0
 };
 
 static const AwaModelDesc MODEL_754B = {
@@ -1081,7 +1083,19 @@ static const AwaModelDesc MODEL_754B = {
     A5_OUT_V_Q12, A5_OUT_N_Q12, A5_MCEP_MEAN_Q10, A5_GPHASE_Q12,
     A5_DW_Q12, A5_W2_SC_Q14, A5_W1_CNT, A5_W2_CNT, A5_W1_SP, A5_W2_SP, A5_W1_SC_Q14,
     A5_DW_Q12, A5_W2_SC_Q14, A5_W1_CNT, A5_W2_CNT, A5_W1_SP, A5_W2_SP, A5_W1_SC_Q14,
-    A5_PRIOR_H_Q10, A5_PRIOR_N_Q10, A5_CBH15_Q13, A5_CBN15_Q13
+    A5_PRIOR_H_Q10, A5_PRIOR_N_Q10, A5_CBH15_Q13, A5_CBN15_Q13, 0
+};
+
+static const AwaModelDesc MODEL_500B = {
+    A5HF_D, A5HF_H, A5HF_H, A5HF_EL, A5HF_DL, A5HF_K, A5HF_K, A5HF_CH, A5HF_CN, A5HF_NPHASE,
+    A5HF_DURB1_Q12, A5HF_F0_BIAS_Q12,
+    A5HF_ART_EMB_Q12, A5HF_PROS_PROJ_Q12, A5HF_GB_G_Q12, A5HF_GB_B_Q12,
+    A5HF_BASE_DUR_Q12, A5HF_DUR_W_Q12, A5HF_DUR_LIN_Q12, A5HF_POS_Q12,
+    A5HF_F0_H_Q12, A5HF_F0_LIN_Q12, A5HF_F0_D_Q12, A5HF_F0_KERN_Q14,
+    A5HF_OUT_V_Q12, A5HF_OUT_N_Q12, A5HF_MCEP_MEAN_Q10, A5HF_GPHASE_Q12,
+    A5HF_DW_Q12, A5HF_W2_SC_Q14, A5HF_W1_CNT, A5HF_W2_CNT, A5HF_W1_SP, A5HF_W2_SP, A5HF_W1_SC_Q14,
+    A5HF_DW_Q12, A5HF_W2_SC_Q14, A5HF_W1_CNT, A5HF_W2_CNT, A5HF_W1_SP, A5HF_W2_SP, A5HF_W1_SC_Q14,
+    A5HF_PRIOR_H_Q10, A5HF_PRIOR_N_Q10, A5HF_CBH15_Q13, A5HF_CBN15_Q13, 1
 };
 
 #ifdef __m68k__
@@ -1196,23 +1210,44 @@ static void vocode_zero_fft_15k(int T, int out_sr, const AwaModelDesc *M) {
         if ((t & 15) == 0) { putchar('.'); fflush(stdout); }
         int fid = g_ids[g_ix[t]];
 
-        /* 1. Project zh (ch) & zn (cn) in Q10 (+ optional analytic prior for 754B) */
-        const int16_t *ph_row = prior_h_q10 ? (prior_h_q10 + fid * ch) : NULL;
+        /* 1. Project zh (ch) & zn (cn) in Q10 (+ optional analytic / coarticulated prior) */
+        static const int16_t COART_K[5] = {26, 56, 92, 56, 26}; /* sum = 256 */
+        int fids[5];
+        if (M->coart_prior) {
+            int o;
+            for (o = -2; o <= 2; o++) {
+                int s = t + o; if (s < 0) s = 0; else if (s >= T) s = T - 1;
+                fids[o + 2] = g_ids[g_ix[s]];
+            }
+        }
+        const int16_t *ph_row = (prior_h_q10 && !M->coart_prior) ? (prior_h_q10 + fid * ch) : NULL;
         for (k = 0; k < ch; k++) {
             int32_t s = 0;
             const int16_t *ov = out_v_q12 + k;
             for (d = 0; d < D; d++, ov += ch) s += (int32_t)hdt[d] * (int32_t)(*ov);
             int32_t v = (s >> 12) + mcep_mean_q10[k];
-            if (ph_row) v += ph_row[k];
+            if (M->coart_prior) {
+                int32_t pr = 0; int o;
+                for (o = 0; o < 5; o++) pr += (int32_t)COART_K[o] * (int32_t)prior_h_q10[fids[o] * ch + k];
+                v += pr >> 8;
+            } else if (ph_row) {
+                v += ph_row[k];
+            }
             zh[k] = sat16(v);
         }
-        const int16_t *pn_row = prior_n_q10 ? (prior_n_q10 + fid * cn) : NULL;
+        const int16_t *pn_row = (prior_n_q10 && !M->coart_prior) ? (prior_n_q10 + fid * cn) : NULL;
         for (k = 0; k < cn; k++) {
             int32_t s = 0;
             const int16_t *on = out_n_q12 + k;
             for (d = 0; d < D; d++, on += cn) s += (int32_t)hdt[d] * (int32_t)(*on);
             int32_t v = (s >> 12) + mcep_mean_q10[ch + k];
-            if (pn_row) v += pn_row[k];
+            if (M->coart_prior) {
+                int32_t pr = 0; int o;
+                for (o = 0; o < 5; o++) pr += (int32_t)COART_K[o] * (int32_t)prior_n_q10[fids[o] * cn + k];
+                v += pr >> 8;
+            } else if (pn_row) {
+                v += pn_row[k];
+            }
             zn[k] = sat16(v);
         }
 
@@ -1352,8 +1387,8 @@ static void vocode_zero_fft_15k(int T, int out_sr, const AwaModelDesc *M) {
     adpcm_flush(&g_adpcm);
 }
 
-static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi, int use_fast, int use_754b) {
-    const AwaModelDesc *M = use_754b ? &MODEL_754B : &MODEL_2KB;
+static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi, int use_fast, int model_sel) {
+    const AwaModelDesc *M = (model_sel == 2) ? &MODEL_500B : (model_sel == 1 ? &MODEL_754B : &MODEL_2KB);
     int D = M->D;
 #ifdef __m68k__
     struct iocs_time tg0 = _iocs_ontime();
@@ -1486,7 +1521,8 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi, int u
 #endif
 
     printf("Synthesizing %d frames (%d Hz, %s, %s)", T, out_sr,
-           use_754b ? "754B" : "2KB", use_fast ? "Zero-FFT" : "HQ-FFT");
+           (model_sel == 2) ? "500B" : (model_sel == 1 ? "754B" : "2KB"),
+           use_fast ? "Zero-FFT" : "HQ-FFT");
     fflush(stdout);
 
     adpcm_init(&g_adpcm);
@@ -1550,7 +1586,7 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi, int u
             while (ti < LUT_PULSE_BANDS - 1 && h_int > ((int)LUT_PULSE_NH[ti] + (int)LUT_PULSE_NH[ti + 1]) / 2) ti++;
             ptbl = LUT_PULSE[ti];
 
-            if (!use_754b) {
+            if (model_sel == 0) {
                 int16_t zh0 = sat16((dot_i16_68k(hdt, AWA_OUT_V0_Q12, AWA_D) >> 12) + AWA_MCEP_MEAN_Q10[0]);
                 harm_active = (zh0 > -11776);
                 if (harm_active) {
@@ -1563,11 +1599,27 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi, int u
                 }
             } else {
                 static int16_t zh[32], zn[16];
+                static const int16_t COART_K[5] = {26, 56, 92, 56, 26};
                 int fid = g_ids[g_ix[t]];
+                int fids[5];
+                if (M->coart_prior) {
+                    int o;
+                    for (o = -2; o <= 2; o++) {
+                        int s = t + o; if (s < 0) s = 0; else if (s >= T) s = T - 1;
+                        fids[o + 2] = g_ids[g_ix[s]];
+                    }
+                }
                 for (k = 0; k < M->ch; k++) {
-                    int32_t s = 0;
+                    int32_t s = 0, pr = 0;
                     for (d = 0; d < D; d++) s += (int32_t)hdt[d] * (int32_t)M->out_v_q12[d * M->ch + k];
-                    zh[k] = sat16((s >> 12) + M->mcep_mean_q10[k] + M->prior_h_q10[fid * M->ch + k]);
+                    if (M->coart_prior) {
+                        int o;
+                        for (o = 0; o < 5; o++) pr += (int32_t)COART_K[o] * (int32_t)M->prior_h_q10[fids[o] * M->ch + k];
+                        pr >>= 8;
+                    } else {
+                        pr = M->prior_h_q10[fid * M->ch + k];
+                    }
+                    zh[k] = sat16((s >> 12) + M->mcep_mean_q10[k] + pr);
                 }
                 harm_active = (zh[0] > -11776);
                 if (harm_active) {
@@ -1575,9 +1627,16 @@ static int synthesize_awa_x68k(const char *text, int out_sr, int use_yomi, int u
                                             M->gphase_q12, M->n_phase, hr_h, hi_h);
                 }
                 for (k = 0; k < M->cn; k++) {
-                    int32_t s = 0;
+                    int32_t s = 0, pr = 0;
                     for (d = 0; d < D; d++) s += (int32_t)hdt[d] * (int32_t)M->out_n_q12[d * M->cn + k];
-                    zn[k] = sat16((s >> 12) + M->mcep_mean_q10[M->ch + k] + M->prior_n_q10[fid * M->cn + k]);
+                    if (M->coart_prior) {
+                        int o;
+                        for (o = 0; o < 5; o++) pr += (int32_t)COART_K[o] * (int32_t)M->prior_n_q10[fids[o] * M->cn + k];
+                        pr >>= 8;
+                    } else {
+                        pr = M->prior_n_q10[fid * M->cn + k];
+                    }
+                    zn[k] = sat16((s >> 12) + M->mcep_mean_q10[M->ch + k] + pr);
                 }
                 noise_active = (zn[0] > -11264);
                 if (noise_active) {
@@ -1688,11 +1747,12 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("awa-tts for X68000 v1.3.4 (2KB / 754B neural TTS + Zero-FFT-ASM & DIC.DAT)\n");
+    printf("awa-tts for X68000 v1.4.0 (2KB / 754B / 500B neural TTS + Zero-FFT-ASM & DIC.DAT)\n");
     printf("Usage: awa68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -2kb      Use 2 KB K2FN model (default, highest quality)\n");
     printf("  -754b     Use 754 B A5V2 model (ultra-fast decoder, ~3x lighter!)\n");
+    printf("  -500b     Use 500 B A5HF model (Hopfield FFN, smallest & fastest!)\n");
     printf("  -hq       Use HQ 15.625 kHz Real-FFT vocoder (default)\n");
     printf("  -fast     Use Zero-FFT wavetable + Biquad vocoder (5-6x faster voc!)\n");
     printf("  -awa      Use awa-g2p (+ optional DIC.DAT, 0.05s, default)\n");
@@ -1703,7 +1763,7 @@ static void print_help(void) {
     printf("  -help     Show this help message\n");
     printf("Examples:\n");
     printf("  awa68k.x\n");
-    printf("  awa68k.x -fast <SJIS text>\n");
+    printf("  awa68k.x -500b -fast <SJIS text>\n");
     printf("  awa68k.x -754b -fast <SJIS text>\n");
     printf("  awa68k.x -yomi -754b -fast <SJIS text>\n");
 }
@@ -1714,7 +1774,7 @@ int main(int argc, char **argv) {
     int adpcm_mode = 0x0403;
     int use_yomi = 0;
     int use_fast = 0;
-    int use_754b = 0;
+    int model_sel = 0; /* 0: 2KB, 1: 754B, 2: 500B */
     const char *dic_path = "DIC.DAT";
 
     int i;
@@ -1740,23 +1800,25 @@ int main(int argc, char **argv) {
             use_fast = 1;
         } else if (strcmp(argv[i], "-hq") == 0) {
             use_fast = 0;
+        } else if (strcmp(argv[i], "-500b") == 0 || strcmp(argv[i], "-hf") == 0) {
+            model_sel = 2;
         } else if (strcmp(argv[i], "-754b") == 0 || strcmp(argv[i], "-mini") == 0) {
-            use_754b = 1;
+            model_sel = 1;
         } else if (strcmp(argv[i], "-2kb") == 0) {
-            use_754b = 0;
+            model_sel = 0;
         } else {
             text = argv[i];
         }
     }
 
     if (!use_yomi) dic_load(dic_path);
-    printf("awa-tts for X68000 v1.3.4 (%s + %s + %s, %d Hz ADPCM)\n",
-           use_754b ? "754B" : "2KB",
+    printf("awa-tts for X68000 v1.4.0 (%s + %s + %s, %d Hz ADPCM)\n",
+           (model_sel == 2) ? "500B" : (model_sel == 1 ? "754B" : "2KB"),
            use_yomi ? "mame-yomi" : (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p"),
            use_fast ? "Zero-FFT" : "HQ-FFT", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
-    synthesize_awa_x68k(text, sr, use_yomi, use_fast, use_754b);
+    synthesize_awa_x68k(text, sr, use_yomi, use_fast, model_sel);
     struct iocs_time t1 = _iocs_ontime();
     int elapsed_cs = t1.sec - t0.sec;
     if (elapsed_cs < 0) elapsed_cs += 8640000;
@@ -1772,7 +1834,7 @@ int main(int argc, char **argv) {
     printf("Finished.\n");
 #else
     (void)adpcm_mode;
-    synthesize_awa_x68k(text, sr, use_yomi, use_fast, use_754b);
+    synthesize_awa_x68k(text, sr, use_yomi, use_fast, model_sel);
     FILE *fp = fopen("out_awa_x68k.pcm", "wb");
     if (fp) {
         fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
