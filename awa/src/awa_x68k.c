@@ -56,6 +56,7 @@ static const int16_t ADPCM_STEP[49] = {
      724,  796,  876,  963, 1060, 1166, 1282, 1411, 1552
 };
 static const int8_t ADPCM_DIFF[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
+static const int8_t ADPCM_DIFF2[8] = { -2, -2, -2, -2, 4, 8, 12, 16 };
 
 typedef struct {
     int16_t  est;
@@ -99,6 +100,198 @@ static void adpcm_push_sample(AdpcmEnc *e, int16_t s) {
     }
 }
 
+static void adpcm_enc_pairs_68k(const int16_t *src, uint8_t *dst, int n_pairs,
+                                int16_t *est_io, int8_t *sidx_io) {
+#ifdef __m68k__
+    register int16_t est __asm__("d0") = *est_io;
+    register int16_t sidx2 __asm__("d1") = (int16_t)((*sidx_io) << 1);
+    const void *args[5] = { src, dst, ADPCM_STEP, ADPCM_DIFF2, (const void *)(long)(n_pairs - 1) };
+    __asm__ __volatile__ (
+        "movem.l %%d2-%%d7/%%a2-%%a4,-(%%sp)\n\t"
+        "move.l  %2,%%a4\n\t"
+        "move.l  0(%%a4),%%a0\n\t"
+        "move.l  4(%%a4),%%a1\n\t"
+        "move.l  8(%%a4),%%a2\n\t"
+        "move.l  12(%%a4),%%a3\n\t"
+        "move.l  16(%%a4),%%d7\n\t"
+        "10:\n\t"
+        /* Sample 0 -> low nibble in d6 */
+        "move.w  (%%a0)+,%%d2\n\t"
+        "asr.w   #4,%%d2\n\t"
+        "moveq   #0,%%d3\n\t"
+        "sub.w   %0,%%d2\n\t"
+        "bpl.s   13f\n\t"
+        "moveq   #8,%%d3\n\t"
+        "neg.w   %%d2\n\t"
+        "13:\n\t"
+        "move.w  0(%%a2,%1.w),%%d4\n\t"
+        "move.w  %%d4,%%d5\n\t"
+        "asr.w   #3,%%d5\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   14f\n\t"
+        "or.w    #4,%%d3\n\t"
+        "sub.w   %%d4,%%d2\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "14:\n\t"
+        "asr.w   #1,%%d4\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   15f\n\t"
+        "or.w    #2,%%d3\n\t"
+        "sub.w   %%d4,%%d2\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "15:\n\t"
+        "asr.w   #1,%%d4\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   16f\n\t"
+        "or.w    #1,%%d3\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "16:\n\t"
+        "btst    #3,%%d3\n\t"
+        "beq.s   17f\n\t"
+        "sub.w   %%d5,%0\n\t"
+        "cmp.w   #-2048,%0\n\t"
+        "bge.s   18f\n\t"
+        "move.w  #-2048,%0\n\t"
+        "bra.s   18f\n\t"
+        "17:\n\t"
+        "add.w   %%d5,%0\n\t"
+        "cmp.w   #2047,%0\n\t"
+        "ble.s   18f\n\t"
+        "move.w  #2047,%0\n\t"
+        "18:\n\t"
+        "move.w  %%d3,%%d6\n\t"
+        "and.w   #7,%%d3\n\t"
+        "move.b  0(%%a3,%%d3.w),%%d2\n\t"
+        "ext.w   %%d2\n\t"
+        "add.w   %%d2,%1\n\t"
+        "bpl.s   19f\n\t"
+        "moveq   #0,%1\n\t"
+        "bra.s   20f\n\t"
+        "19:\n\t"
+        "cmp.w   #96,%1\n\t"
+        "ble.s   20f\n\t"
+        "moveq   #96,%1\n\t"
+        "20:\n\t"
+        /* Sample 1 -> high nibble in d3 */
+        "move.w  (%%a0)+,%%d2\n\t"
+        "asr.w   #4,%%d2\n\t"
+        "moveq   #0,%%d3\n\t"
+        "sub.w   %0,%%d2\n\t"
+        "bpl.s   23f\n\t"
+        "moveq   #8,%%d3\n\t"
+        "neg.w   %%d2\n\t"
+        "23:\n\t"
+        "move.w  0(%%a2,%1.w),%%d4\n\t"
+        "move.w  %%d4,%%d5\n\t"
+        "asr.w   #3,%%d5\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   24f\n\t"
+        "or.w    #4,%%d3\n\t"
+        "sub.w   %%d4,%%d2\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "24:\n\t"
+        "asr.w   #1,%%d4\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   25f\n\t"
+        "or.w    #2,%%d3\n\t"
+        "sub.w   %%d4,%%d2\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "25:\n\t"
+        "asr.w   #1,%%d4\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   26f\n\t"
+        "or.w    #1,%%d3\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "26:\n\t"
+        "btst    #3,%%d3\n\t"
+        "beq.s   27f\n\t"
+        "sub.w   %%d5,%0\n\t"
+        "cmp.w   #-2048,%0\n\t"
+        "bge.s   28f\n\t"
+        "move.w  #-2048,%0\n\t"
+        "bra.s   28f\n\t"
+        "27:\n\t"
+        "add.w   %%d5,%0\n\t"
+        "cmp.w   #2047,%0\n\t"
+        "ble.s   28f\n\t"
+        "move.w  #2047,%0\n\t"
+        "28:\n\t"
+        "move.w  %%d3,%%d4\n\t"
+        "lsl.w   #4,%%d4\n\t"
+        "or.w    %%d6,%%d4\n\t"
+        "move.b  %%d4,(%%a1)+\n\t"
+        "and.w   #7,%%d3\n\t"
+        "move.b  0(%%a3,%%d3.w),%%d2\n\t"
+        "ext.w   %%d2\n\t"
+        "add.w   %%d2,%1\n\t"
+        "bpl.s   29f\n\t"
+        "moveq   #0,%1\n\t"
+        "bra.s   30f\n\t"
+        "29:\n\t"
+        "cmp.w   #96,%1\n\t"
+        "ble.s   30f\n\t"
+        "moveq   #96,%1\n\t"
+        "30:\n\t"
+        "dbra    %%d7,10b\n\t"
+        "movem.l (%%sp)+,%%d2-%%d7/%%a2-%%a4\n\t"
+        : "+d" (est), "+d" (sidx2)
+        : "a" (args)
+        : "a0", "a1", "cc", "memory"
+    );
+    *est_io = est;
+    *sidx_io = (int8_t)(sidx2 >> 1);
+#else
+    int p;
+    int16_t est = *est_io;
+    int8_t sidx = *sidx_io;
+    for (p = 0; p < n_pairs; p++) {
+        uint8_t byte = 0;
+        int k;
+        for (k = 0; k < 2; k++) {
+            int16_t diff = (src[p * 2 + k] >> 4) - est;
+            uint8_t code = 0;
+            if (diff < 0) { code = 8; diff = -diff; }
+            int16_t step = ADPCM_STEP[sidx];
+            int16_t delta = step >> 3;
+            if (diff >= step) { code |= 4; diff -= step; delta += step; }
+            step >>= 1;
+            if (diff >= step) { code |= 2; diff -= step; delta += step; }
+            step >>= 1;
+            if (diff >= step) { code |= 1; delta += step; }
+            if (code & 8) est -= delta; else est += delta;
+            if (est > 2047) est = 2047; else if (est < -2048) est = -2048;
+            sidx += ADPCM_DIFF[code & 7];
+            if (sidx < 0) sidx = 0; else if (sidx > 48) sidx = 48;
+            if (k == 0) byte = code & 0x0F;
+            else byte |= (uint8_t)((code & 0x0F) << 4);
+        }
+        dst[p] = byte;
+    }
+    *est_io = est;
+    *sidx_io = sidx;
+#endif
+}
+
+static void adpcm_push_block(AdpcmEnc *e, const int16_t *src, int n) {
+    int i = 0;
+    if (e->nibble_hi && n > 0) {
+        adpcm_push_sample(e, src[0]);
+        i = 1;
+    }
+    int rem = n - i;
+    int pairs = rem >> 1;
+    if (pairs > 0) {
+        int max_pairs = (int)(ADPCM_BUF_SIZE - e->out_bytes);
+        if (pairs > max_pairs) pairs = max_pairs;
+        if (pairs > 0) {
+            adpcm_enc_pairs_68k(src + i, e->buf + e->out_bytes, pairs, &e->est, &e->step_idx);
+            e->out_bytes += (uint32_t)pairs;
+            i += pairs << 1;
+        }
+    }
+    while (i < n) adpcm_push_sample(e, src[i++]);
+}
+
 static void adpcm_flush(AdpcmEnc *e) {
     if (e->nibble_hi && e->out_bytes < ADPCM_BUF_SIZE) {
         e->buf[e->out_bytes++] = e->cur_byte;
@@ -116,7 +309,10 @@ static inline int16_t sat16(int32_t x) {
 }
 
 static uint32_t isqrt32(uint32_t n) {
-    uint32_t r = 0, bit = 1UL << 30;
+    uint32_t r = 0, bit;
+    if (n < 65536UL)         bit = 1UL << 14;
+    else if (n < (1UL << 24)) bit = 1UL << 22;
+    else                      bit = 1UL << 30;
     while (bit > n) bit >>= 2;
     while (bit != 0) {
         if (n >= r + bit) { n -= r + bit; r = (r >> 1) + bit; }
@@ -520,15 +716,82 @@ static inline uint32_t udiv_D_68k(uint32_t s, int D) {
     return s / (uint32_t)D;
 }
 
+static inline uint32_t sum_sq_q8_68k(const int16_t *v, int D) {
+#ifdef __m68k__
+    uint32_t s = 0;
+    int32_t tmp;
+    int16_t n = (int16_t)(D - 1);
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.w  (%1)+,%2\n\t"
+        "asr.w   #2,%2\n\t"
+        "muls.w  %2,%2\n\t"
+        "add.l   %2,%0\n\t"
+        "dbra    %3,1b\n\t"
+        : "+d" (s), "+a" (v), "=&d" (tmp), "+d" (n)
+        :
+        : "cc"
+    );
+    return s;
+#else
+    uint32_t s = 0;
+    int d;
+    for (d = 0; d < D; d++) {
+        int16_t q = v[d] >> 2;
+        s += (uint32_t)((int32_t)q * (int32_t)q);
+    }
+    return s;
+#endif
+}
+
+static inline void rms_affine_apply_68k(const int16_t *ht_r, int16_t *rt,
+                                        const int16_t *g, const int16_t *b_q10,
+                                        int16_t inv_q12, int D) {
+#ifdef __m68k__
+    int16_t n = (int16_t)(D - 1);
+    int32_t d0, d1;
+    int32_t sh12 = 12;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.w  (%0)+,%5\n\t"
+        "muls.w  %7,%5\n\t"
+        "asr.l   %8,%5\n\t"
+        "muls.w  (%2)+,%5\n\t"
+        "asr.l   %8,%5\n\t"
+        "move.w  (%3)+,%6\n\t"
+        "ext.l   %6\n\t"
+        "add.l   %6,%5\n\t"
+        "move.w  %5,%6\n\t"
+        "ext.l   %6\n\t"
+        "cmp.l   %5,%6\n\t"
+        "beq.s   2f\n\t"
+        "tst.l   %5\n\t"
+        "smi     %5\n\t"
+        "ext.w   %5\n\t"
+        "eor.w   #0x7FFF,%5\n\t"
+        "2:\n\t"
+        "move.w  %5,(%1)+\n\t"
+        "dbra    %4,1b\n\t"
+        : "+a" (ht_r), "+a" (rt), "+a" (g), "+a" (b_q10), "+d" (n),
+          "=&d" (d0), "=&d" (d1)
+        : "d" (inv_q12), "d" (sh12)
+        : "cc", "memory"
+    );
+#else
+    int d;
+    for (d = 0; d < D; d++) {
+        int16_t rn = (int16_t)(((int32_t)ht_r[d] * (int32_t)inv_q12) >> 12);
+        int32_t val = (((int32_t)rn * (int32_t)g[d]) >> 12) + (int32_t)b_q10[d];
+        rt[d] = sat16(val);
+    }
+#endif
+}
+
 static void rms_norm_q10(int16_t *x, int T, int D) {
     int t, d;
     int16_t *v = x;
     for (t = 0; t < T; t++, v += D) {
-        uint32_t s = 0;
-        for (d = 0; d < D; d++) {
-            int16_t q = v[d] >> 2;
-            s += (uint32_t)((int32_t)q * (int32_t)q);
-        }
+        uint32_t s = sum_sq_q8_68k(v, D);
         uint32_t rms_q8 = isqrt32(udiv_D_68k(s, D));
         int16_t inv_q12 = inv_rms_q12_68k(rms_q8);
         for (d = 0; d < D; d++) {
@@ -539,24 +802,88 @@ static void rms_norm_q10(int16_t *x, int T, int D) {
 
 static int16_t g_r[MAX_FRAMES * AWA_D];
 static int16_t g_c[AWA_D];
-static int16_t g_a[AWA_DH];
 
-static inline int32_t sparse_dot_68k(const int16_t *x, const int8_t *sp, int cnt) {
+static inline void dw_conv7_interior_68k(const int16_t *r_base, const int16_t *dw_q12,
+                                         int16_t *c_out, int D, int16_t stride_b) {
+#ifdef __m68k__
+    int16_t n = (int16_t)(D - 1);
+    const int16_t *rp;
+    int32_t acc, tmp;
+    int32_t sh12 = 12;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "movea.l %0,%4\n\t"
+        "addq.l  #2,%0\n\t"
+        "move.w  (%4),%5\n\t"
+        "muls.w  (%1)+,%5\n\t"
+        "adda.w  %7,%4\n\t"
+        "move.w  (%4),%6\n\t"
+        "muls.w  (%1)+,%6\n\t"
+        "add.l   %6,%5\n\t"
+        "adda.w  %7,%4\n\t"
+        "move.w  (%4),%6\n\t"
+        "muls.w  (%1)+,%6\n\t"
+        "add.l   %6,%5\n\t"
+        "adda.w  %7,%4\n\t"
+        "move.w  (%4),%6\n\t"
+        "muls.w  (%1)+,%6\n\t"
+        "add.l   %6,%5\n\t"
+        "adda.w  %7,%4\n\t"
+        "move.w  (%4),%6\n\t"
+        "muls.w  (%1)+,%6\n\t"
+        "add.l   %6,%5\n\t"
+        "adda.w  %7,%4\n\t"
+        "move.w  (%4),%6\n\t"
+        "muls.w  (%1)+,%6\n\t"
+        "add.l   %6,%5\n\t"
+        "adda.w  %7,%4\n\t"
+        "move.w  (%4),%6\n\t"
+        "muls.w  (%1)+,%6\n\t"
+        "add.l   %6,%5\n\t"
+        "asr.l   %8,%5\n\t"
+        "move.w  %5,%6\n\t"
+        "ext.l   %6\n\t"
+        "cmp.l   %5,%6\n\t"
+        "beq.s   2f\n\t"
+        "tst.l   %5\n\t"
+        "smi     %5\n\t"
+        "ext.w   %5\n\t"
+        "eor.w   #0x7FFF,%5\n\t"
+        "2:\n\t"
+        "move.w  %5,(%2)+\n\t"
+        "dbra    %3,1b\n\t"
+        : "+a" (r_base), "+a" (dw_q12), "+a" (c_out), "+d" (n),
+          "=&a" (rp), "=&d" (acc), "=&d" (tmp)
+        : "d" (stride_b), "d" (sh12)
+        : "cc", "memory"
+    );
+#else
+    int d, j;
+    int dil_D = stride_b >> 1;
+    for (d = 0; d < D; d++, dw_q12 += 7) {
+        int32_t acc = 0;
+        const int16_t *rp = r_base + d;
+        for (j = 0; j < 7; j++, rp += dil_D) acc += (int32_t)(*rp) * (int32_t)dw_q12[j];
+        c_out[d] = sat16(acc >> 12);
+    }
+#endif
+}
+
+static inline int32_t sparse_dot16_68k(const int16_t *x, const int16_t *sp, int cnt) {
     if (cnt <= 0) return 0;
 #ifdef __m68k__
     int32_t acc = 0;
-    int32_t tmp_off = 0, tmp_w = 0;
+    int16_t tmp_off;
+    int32_t tmp_val;
     int16_t n = (int16_t)(cnt - 1);
     __asm__ __volatile__ (
         "1:\n\t"
-        "moveq   #0,%2\n\t"
-        "move.b  (%1)+,%2\n\t"
-        "move.b  (%1)+,%3\n\t"
-        "ext.w   %3\n\t"
-        "muls.w  0(%5,%2.w),%3\n\t"
+        "move.w  (%1)+,%2\n\t"
+        "move.w  0(%5,%2.w),%3\n\t"
+        "muls.w  (%1)+,%3\n\t"
         "add.l   %3,%0\n\t"
         "dbra    %4,1b\n\t"
-        : "+d" (acc), "+a" (sp), "=&d" (tmp_off), "=&d" (tmp_w), "+d" (n)
+        : "+d" (acc), "+a" (sp), "=&d" (tmp_off), "=&d" (tmp_val), "+d" (n)
         : "a" (x)
         : "cc"
     );
@@ -565,8 +892,8 @@ static inline int32_t sparse_dot_68k(const int16_t *x, const int8_t *sp, int cnt
     int32_t acc = 0;
     int k;
     for (k = 0; k < cnt; k++) {
-        uint8_t boff = (uint8_t)sp[0];
-        int8_t w = sp[1];
+        int16_t boff = sp[0];
+        int16_t w = sp[1];
         sp += 2;
         acc += (int32_t)x[boff >> 1] * (int32_t)w;
     }
@@ -574,63 +901,162 @@ static inline int32_t sparse_dot_68k(const int16_t *x, const int8_t *sp, int cnt
 #endif
 }
 
+static inline void sparse_axpy16_68k(int32_t *out_acc, const int16_t *sp, int cnt, int16_t a_j) {
+    if (cnt <= 0) return;
+#ifdef __m68k__
+    int16_t tmp_off;
+    int32_t tmp_val;
+    int16_t n = (int16_t)(cnt - 1);
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.w  (%0)+,%2\n\t"
+        "move.w  %5,%3\n\t"
+        "muls.w  (%0)+,%3\n\t"
+        "add.l   %3,0(%4,%2.w)\n\t"
+        "dbra    %1,1b\n\t"
+        : "+a" (sp), "+d" (n), "=&d" (tmp_off), "=&d" (tmp_val)
+        : "a" (out_acc), "d" (a_j)
+        : "cc", "memory"
+    );
+#else
+    int k;
+    for (k = 0; k < cnt; k++) {
+        int16_t boff = sp[0];
+        int16_t w = sp[1];
+        sp += 2;
+        out_acc[boff >> 2] += (int32_t)a_j * (int32_t)w;
+    }
+#endif
+}
+
+static int16_t g_act_w1_sp[AWA_DH * AWA_D * 2];
+static int16_t g_act_w2_sp[AWA_DH * AWA_D * 2];
+
 static void run_stack_q10(int16_t *h, int T, int D, int H, int ksz, int loop_off, int loops,
                           const int16_t *gb_g_q12, const int16_t *gb_b_q12,
                           const int16_t *dw_q12,
                           const uint8_t *w1_cnt, const int8_t *w1_sp, int16_t w1_sc_q14,
                           const uint8_t *w2_cnt, const int8_t *w2_sp, const int16_t *w2_sc_q14) {
+    /* Transpose W2 to row-major + compact dead neurons + widen to int16 pairs */
+    uint8_t w2_rcnt[AWA_DH];
+    uint8_t act_w1_cnt[AWA_DH], act_w2_cnt[AWA_DH];
+    int8_t  j_to_act[AWA_DH];
+    uint16_t act_w2_off[AWA_DH];
+    int l, t, d, j, k;
+
+    memset(w2_rcnt, 0, (size_t)H);
+    {
+        const int8_t *p = w2_sp;
+        for (d = 0; d < D; d++) {
+            int cnt = w2_cnt[d];
+            for (k = 0; k < cnt; k++, p += 2) {
+                w2_rcnt[((uint8_t)p[0]) >> 1]++;
+            }
+        }
+    }
+    int H_act = 0;
+    uint16_t w1_pos = 0, w2_pos = 0;
+    {
+        const int8_t *p1 = w1_sp;
+        for (j = 0; j < H; j++) {
+            int c1 = w1_cnt[j];
+            if (c1 > 0 && w2_rcnt[j] > 0) {
+                j_to_act[j] = (int8_t)H_act;
+                act_w1_cnt[H_act] = (uint8_t)c1;
+                for (k = 0; k < c1; k++, p1 += 2) {
+                    g_act_w1_sp[w1_pos++] = (int16_t)(uint8_t)p1[0];
+                    g_act_w1_sp[w1_pos++] = (int16_t)p1[1];
+                }
+                act_w2_cnt[H_act] = w2_rcnt[j];
+                act_w2_off[H_act] = w2_pos;
+                w2_pos = (uint16_t)(w2_pos + (uint16_t)w2_rcnt[j] * 2);
+                H_act++;
+            } else {
+                j_to_act[j] = -1;
+                p1 += c1 * 2;
+            }
+        }
+    }
+    {
+        const int8_t *p2 = w2_sp;
+        for (d = 0; d < D; d++) {
+            int cnt = w2_cnt[d];
+            int16_t doff4 = (int16_t)(d << 2);
+            for (k = 0; k < cnt; k++, p2 += 2) {
+                int a = j_to_act[((uint8_t)p2[0]) >> 1];
+                if (a >= 0) {
+                    uint16_t pos = act_w2_off[a];
+                    g_act_w2_sp[pos]     = doff4;
+                    g_act_w2_sp[pos + 1] = (int16_t)p2[1];
+                    act_w2_off[a] = (uint16_t)(pos + 2);
+                }
+            }
+        }
+    }
+
     int hk = ksz / 2;
-    int l, t, d, j;
+    int16_t b_q10[AWA_D];
+    int32_t out_acc[AWA_D];
     for (l = 0; l < loops; l++) {
         int dil = 1 << (l % 3);
         int dil_D = dil * D;
+        int16_t stride_b = (int16_t)(dil_D << 1);
+        int t_in_lo = hk * dil;
+        int t_in_hi = T - hk * dil;
         const int16_t *g = gb_g_q12 + (loop_off + l) * D;
         const int16_t *b = gb_b_q12 + (loop_off + l) * D;
+        for (d = 0; d < D; d++) b_q10[d] = b[d] >> 2;
+
         const int16_t *ht_r = h;
         int16_t *rt = g_r;
         for (t = 0; t < T; t++, ht_r += D, rt += D) {
-            uint32_t s = 0;
-            for (d = 0; d < D; d++) { int16_t q = ht_r[d] >> 2; s += (uint32_t)((int32_t)q * (int32_t)q); }
+            uint32_t s = sum_sq_q8_68k(ht_r, D);
             uint32_t rms_q8 = isqrt32(udiv_D_68k(s, D));
             int16_t inv_q12 = inv_rms_q12_68k(rms_q8);
-            for (d = 0; d < D; d++) {
-                int16_t rn = (int16_t)(((int32_t)ht_r[d] * (int32_t)inv_q12) >> 12);
-                int32_t val = (((int32_t)rn * (int32_t)g[d]) >> 12) + (b[d] >> 2);
-                rt[d] = sat16(val);
-            }
+            rms_affine_apply_68k(ht_r, rt, g, b_q10, inv_q12, D);
         }
+
         int16_t *ht = h;
         const int16_t *r_base = g_r - hk * dil_D;
         for (t = 0; t < T; t++, ht += D, r_base += D) {
-            const int16_t *dwd = dw_q12;
-            int s0 = t - hk * dil;
-            for (d = 0; d < D; d++, dwd += ksz) {
-                int32_t acc = 0;
-                const int16_t *rp = r_base + d;
-                int s = s0;
-                for (j = 0; j < ksz; j++, s += dil, rp += dil_D) {
-                    if (s >= 0 && s < T) acc += (int32_t)(*rp) * (int32_t)dwd[j];
+            if (ksz == 7 && t >= t_in_lo && t < t_in_hi) {
+                dw_conv7_interior_68k(r_base, dw_q12, g_c, D, stride_b);
+            } else {
+                const int16_t *dwd = dw_q12;
+                int s0 = t - hk * dil;
+                for (d = 0; d < D; d++, dwd += ksz) {
+                    int32_t acc = 0;
+                    const int16_t *rp = r_base + d;
+                    int s = s0;
+                    for (j = 0; j < ksz; j++, s += dil, rp += dil_D) {
+                        if (s >= 0 && s < T) acc += (int32_t)(*rp) * (int32_t)dwd[j];
+                    }
+                    g_c[d] = sat16(acc >> 12);
                 }
-                g_c[d] = sat16(acc >> 12);
             }
-            const int8_t *sp1 = w1_sp;
-            for (j = 0; j < H; j++) {
-                int cnt = w1_cnt[j];
-                int32_t acc = sparse_dot_68k(g_c, sp1, cnt);
-                sp1 += cnt * 2;
+
+            memset(out_acc, 0, (size_t)D * sizeof(int32_t));
+            const int16_t *sp1 = g_act_w1_sp;
+            const int16_t *sp2 = g_act_w2_sp;
+            for (j = 0; j < H_act; j++) {
+                int c1 = act_w1_cnt[j];
+                int c2 = act_w2_cnt[j];
+                int32_t acc = sparse_dot16_68k(g_c, sp1, c1);
+                sp1 += c1 * 2;
                 if (acc > 0) {
-                    g_a[j] = sat16(((int32_t)sat16(acc >> 4) * (int32_t)w1_sc_q14) >> 10);
-                } else {
-                    g_a[j] = 0;
+                    int16_t a_j = sat16(((int32_t)sat16(acc >> 4) * (int32_t)w1_sc_q14) >> 10);
+                    if (a_j != 0) {
+                        sparse_axpy16_68k(out_acc, sp2, c2, a_j);
+                    }
                 }
+                sp2 += c2 * 2;
             }
-            const int8_t *sp2 = w2_sp;
             for (d = 0; d < D; d++) {
-                int cnt = w2_cnt[d];
-                int32_t acc = sparse_dot_68k(g_a, sp2, cnt);
-                sp2 += cnt * 2;
-                int32_t delta = ((int32_t)sat16(acc >> 4) * (int32_t)w2_sc_q14[d]) >> 10;
-                ht[d] = sat16((int32_t)ht[d] + delta);
+                int32_t acc = out_acc[d];
+                if (acc != 0) {
+                    int32_t delta = ((int32_t)sat16(acc >> 4) * (int32_t)w2_sc_q14[d]) >> 10;
+                    ht[d] = sat16((int32_t)ht[d] + delta);
+                }
             }
         }
     }
@@ -1209,23 +1635,245 @@ static void mk_biquad_bp_q14(int fc_hz, int q_x100, int16_t *b0_o, int16_t *a1_o
     *a2_o = (int16_t)(((32768L - al) * 16384L) / den);
 }
 
+static void voc_voiced_68k(const int16_t *wt_prev, const int16_t *wt_cur, int32_t *acc_buf,
+                           int n_samp, uint32_t *ph_io, uint32_t step_q16, uint16_t alpha_step) {
+#ifdef __m68k__
+    register uint16_t ph __asm__("d0") = (uint16_t)(*ph_io);
+    const void *args[6] = {
+        wt_prev, wt_cur, acc_buf,
+        (const void *)(long)(uint16_t)step_q16,
+        (const void *)(long)alpha_step,
+        (const void *)(long)(n_samp - 1)
+    };
+    __asm__ __volatile__ (
+        "movem.l %%d1-%%d7/%%a2-%%a3,-(%%sp)\n\t"
+        "move.l  %1,%%a3\n\t"
+        "move.l  0(%%a3),%%a0\n\t"  /* wt_prev (65 entries) */
+        "move.l  4(%%a3),%%a1\n\t"  /* wt_cur  (65 entries) */
+        "move.l  8(%%a3),%%a2\n\t"  /* acc_buf */
+        "move.l  12(%%a3),%%d1\n\t" /* step_q16 (low 16) */
+        "move.l  16(%%a3),%%d2\n\t" /* alpha_step (low 16) */
+        "move.l  20(%%a3),%%d7\n\t" /* n_samp - 1 */
+        "moveq   #0,%%d3\n\t"       /* alpha_q8 */
+        "1:\n\t"
+        "add.w   %%d1,%0\n\t"       /* ph += step_q16 (mod 65536) */
+        "move.w  %0,%%d4\n\t"
+        "rol.w   #7,%%d4\n\t"
+        "and.w   #0x7E,%%d4\n\t"    /* d4 = i0 * 2 */
+        "move.w  %0,%%d5\n\t"
+        "lsr.w   #2,%%d5\n\t"
+        "and.w   #255,%%d5\n\t"     /* d5 = fr (0..255) */
+        /* vp = wt_prev[i0] + ((wt_prev[i0+1] - wt_prev[i0]) * fr) >> 8 */
+        "move.w  2(%%a0,%%d4.w),%%d6\n\t"
+        "sub.w   0(%%a0,%%d4.w),%%d6\n\t"
+        "muls.w  %%d5,%%d6\n\t"
+        "asr.l   #8,%%d6\n\t"
+        "add.w   0(%%a0,%%d4.w),%%d6\n\t" /* d6.w = vp */
+        /* vc = wt_cur[i0] + ((wt_cur[i0+1] - wt_cur[i0]) * fr) >> 8 */
+        "move.w  2(%%a1,%%d4.w),%%a3\n\t" /* temp via d4? wait: use stack/reg! */
+        "move.w  0(%%a1,%%d4.w),%%d4\n\t" /* d4.w = wt_cur[i0] */
+        "exg     %%d4,%%a3\n\t"           /* d4.w = wt_cur[i0+1], a3 = wt_cur[i0] */
+        "sub.w   %%a3,%%d4\n\t"           /* d4.w = d_c */
+        "muls.w  %%d5,%%d4\n\t"
+        "asr.l   #8,%%d4\n\t"
+        "add.w   %%a3,%%d4\n\t"           /* d4.w = vc */
+        /* voiced = (int32_t)vp + (((int32_t)(int16_t)(vc - vp) * alpha) >> 8) */
+        "sub.w   %%d6,%%d4\n\t"           /* d4.w = dv = vc - vp */
+        "move.w  %%d3,%%d5\n\t"
+        "lsr.w   #8,%%d5\n\t"             /* d5.w = alpha */
+        "muls.w  %%d5,%%d4\n\t"
+        "asr.l   #8,%%d4\n\t"
+        "ext.l   %%d6\n\t"
+        "add.l   %%d6,%%d4\n\t"
+        "move.l  %%d4,(%%a2)+\n\t"
+        "add.w   %%d2,%%d3\n\t"           /* alpha_q8 += alpha_step */
+        "dbra    %%d7,1b\n\t"
+        "movem.l (%%sp)+,%%d1-%%d7/%%a2-%%a3\n\t"
+        : "+d" (ph)
+        : "a" (args)
+        : "a0", "a1", "cc", "memory"
+    );
+    *ph_io = (uint32_t)ph;
+#else
+    uint32_t ph_q16 = *ph_io;
+    uint16_t alpha_q8 = 0;
+    int j;
+    for (j = 0; j < n_samp; j++, alpha_q8 += alpha_step) {
+        ph_q16 = (ph_q16 + step_q16) & 0xFFFFu;
+        int i0 = (int)(ph_q16 >> 10);
+        int16_t fr = (int16_t)((ph_q16 >> 2) & 255);
+        int16_t d_p = (int16_t)(wt_prev[i0 + 1] - wt_prev[i0]);
+        int16_t d_c = (int16_t)(wt_cur[i0 + 1]  - wt_cur[i0]);
+        int16_t vp = (int16_t)(wt_prev[i0] + (((int32_t)d_p * (int32_t)fr) >> 8));
+        int16_t vc = (int16_t)(wt_cur[i0]  + (((int32_t)d_c * (int32_t)fr) >> 8));
+        int16_t alpha = (int16_t)(alpha_q8 >> 8);
+        int16_t dv = (int16_t)(vc - vp);
+        acc_buf[j] = (int32_t)vp + (((int32_t)dv * (int32_t)alpha) >> 8);
+    }
+    *ph_io = ph_q16;
+#endif
+}
+
+static void voc_lfsr_68k(int16_t *wnbuf, int n_samp, uint32_t *lfsr_io) {
+#ifdef __m68k__
+    uint32_t lfsr = *lfsr_io;
+    uint32_t poly = 0xD0000001u;
+    int16_t gain = 7094;
+    int16_t cnt = (int16_t)(n_samp - 1);
+    int32_t tmp;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "lsr.l   #1,%0\n\t"
+        "bcc.s   2f\n\t"
+        "eor.l   %4,%0\n\t"
+        "2:\n\t"
+        "move.l  %0,%3\n\t"
+        "swap    %3\n\t"
+        "muls.w  %5,%3\n\t"
+        "add.l   %3,%3\n\t"
+        "swap    %3\n\t"
+        "move.w  %3,(%1)+\n\t"
+        "dbra    %2,1b\n\t"
+        : "+d" (lfsr), "+a" (wnbuf), "+d" (cnt), "=&d" (tmp)
+        : "d" (poly), "d" (gain)
+        : "cc", "memory"
+    );
+    *lfsr_io = lfsr;
+#else
+    uint32_t lfsr = *lfsr_io;
+    int j;
+    for (j = 0; j < n_samp; j++) {
+        uint32_t lsb = lfsr & 1u;
+        lfsr >>= 1;
+        if (lsb) lfsr ^= 0xD0000001u;
+        wnbuf[j] = (int16_t)(((int32_t)(int16_t)(lfsr >> 16) * (int32_t)(int16_t)7094) >> 15);
+    }
+    *lfsr_io = lfsr;
+#endif
+}
+
+static void voc_biquad_add_68k(const int16_t *wnbuf, int32_t *acc_buf, int n_samp,
+                               int16_t b0, int16_t a1, int16_t a2, int16_t g_q12,
+                               int16_t *st) {
+#ifdef __m68k__
+    int16_t c[4] = { b0, a1, a2, g_q12 };
+    const void *args[5] = { wnbuf, acc_buf, c, st, (const void *)(long)(n_samp - 1) };
+    __asm__ __volatile__ (
+        "movem.l %%d0-%%d7/%%a0-%%a3,-(%%sp)\n\t"
+        "move.l  %0,%%a3\n\t"
+        "move.l  0(%%a3),%%a0\n\t"  /* wnbuf */
+        "move.l  4(%%a3),%%a1\n\t"  /* acc_buf */
+        "move.l  8(%%a3),%%a2\n\t"  /* c[4] = {b0, a1, a2, g_q12} */
+        "move.l  16(%%a3),%%d4\n\t" /* n_samp - 1 */
+        "move.l  12(%%a3),%%a3\n\t" /* st[4] = {x1, x2, y1, y2} */
+        "move.w  0(%%a3),%%d0\n\t"  /* x1 */
+        "move.w  2(%%a3),%%d1\n\t"  /* x2 */
+        "move.w  4(%%a3),%%d2\n\t"  /* y1 */
+        "move.w  6(%%a3),%%d3\n\t"  /* y2 */
+        "1:\n\t"
+        "move.w  (%%a0)+,%%d7\n\t"  /* wn */
+        "move.w  %%d7,%%d5\n\t"
+        "sub.w   %%d1,%%d5\n\t"     /* dx = wn - x2 */
+        "muls.w  0(%%a2),%%d5\n\t"  /* b0 * dx */
+        "move.w  %%d2,%%d6\n\t"
+        "muls.w  2(%%a2),%%d6\n\t"  /* a1 * y1 */
+        "sub.l   %%d6,%%d5\n\t"
+        "move.w  %%d3,%%d6\n\t"
+        "muls.w  4(%%a2),%%d6\n\t"  /* a2 * y2 */
+        "sub.l   %%d6,%%d5\n\t"
+        "asr.l   #8,%%d5\n\t"
+        "asr.l   #6,%%d5\n\t"       /* y0 >> 14 */
+        "move.w  %%d5,%%d6\n\t"
+        "ext.l   %%d6\n\t"
+        "cmp.l   %%d5,%%d6\n\t"
+        "beq.s   2f\n\t"
+        "tst.l   %%d5\n\t"
+        "smi     %%d5\n\t"
+        "ext.w   %%d5\n\t"
+        "eor.w   #0x7FFF,%%d5\n\t"
+        "2:\n\t"
+        "move.w  %%d0,%%d1\n\t"     /* x2 = x1 */
+        "move.w  %%d7,%%d0\n\t"     /* x1 = wn */
+        "move.w  %%d2,%%d3\n\t"     /* y2 = y1 */
+        "move.w  %%d5,%%d2\n\t"     /* y1 = y0s */
+        "muls.w  6(%%a2),%%d5\n\t"  /* y0s * g_q12 */
+        "asr.l   #8,%%d5\n\t"
+        "asr.l   #4,%%d5\n\t"       /* >> 12 */
+        "add.l   %%d5,(%%a1)+\n\t"
+        "dbra    %%d4,1b\n\t"
+        "move.w  %%d0,0(%%a3)\n\t"
+        "move.w  %%d1,2(%%a3)\n\t"
+        "move.w  %%d2,4(%%a3)\n\t"
+        "move.w  %%d3,6(%%a3)\n\t"
+        "movem.l (%%sp)+,%%d0-%%d7/%%a0-%%a3\n\t"
+        :
+        : "a" (args)
+        : "cc", "memory"
+    );
+#else
+    int16_t x1 = st[0], x2 = st[1], y1 = st[2], y2 = st[3];
+    int j;
+    for (j = 0; j < n_samp; j++) {
+        int16_t wn = wnbuf[j];
+        int16_t dx = (int16_t)(wn - x2);
+        int32_t y0 = ((int32_t)b0 * (int32_t)dx - (int32_t)a1 * (int32_t)y1 - (int32_t)a2 * (int32_t)y2) >> 14;
+        int16_t y0s = sat16(y0);
+        x2 = x1; x1 = wn; y2 = y1; y1 = y0s;
+        acc_buf[j] += ((int32_t)y0s * (int32_t)g_q12) >> 12;
+    }
+    st[0] = x1; st[1] = x2; st[2] = y1; st[3] = y2;
+#endif
+}
+
+static void voc_finalize_68k(const int32_t *acc_buf, int16_t *fbuf, int n_samp) {
+#ifdef __m68k__
+    int16_t cnt = (int16_t)(n_samp - 1);
+    int32_t d0, d1;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.l  (%0)+,%3\n\t"
+        "asl.l   #2,%3\n\t"
+        "move.w  %3,%4\n\t"
+        "ext.l   %4\n\t"
+        "cmp.l   %3,%4\n\t"
+        "beq.s   2f\n\t"
+        "tst.l   %3\n\t"
+        "smi     %3\n\t"
+        "ext.w   %3\n\t"
+        "eor.w   #0x7FFF,%3\n\t"
+        "2:\n\t"
+        "move.w  %3,(%1)+\n\t"
+        "dbra    %2,1b\n\t"
+        : "+a" (acc_buf), "+a" (fbuf), "+d" (cnt), "=&d" (d0), "=&d" (d1)
+        :
+        : "cc", "memory"
+    );
+#else
+    int j;
+    for (j = 0; j < n_samp; j++) fbuf[j] = sat16(acc_buf[j] << 2);
+#endif
+}
+
 static void vocode_zero_fft_15k(int T, int out_sr, const AwaModelDesc *M) {
     /* 10 coarse Mel noise anchors in 700..7400 Hz (5 in Band 1, 5 in Band 2) */
     static const int16_t N_HZ[10] = { 750, 1200, 1750, 2400, 3200, 4100, 4900, 5700, 6500, 7300 };
     static int32_t wt32[64];
-    static int16_t wt_prev[64], wt_cur[64];
+    static int16_t wt_prev[65], wt_cur[65];
     static int16_t zh[32], zn[16];
+    static int32_t acc_buf[176];
+    static int16_t wnbuf[176];
     int D = M->D, ch = M->ch, cn = M->cn, n_phase = M->n_phase;
     const int16_t *out_v_q12 = M->out_v_q12, *out_n_q12 = M->out_n_q12;
     const int16_t *mcep_mean_q10 = M->mcep_mean_q10, *gphase_q12 = M->gphase_q12;
     const int16_t *prior_h_q10 = M->prior_h_q10, *prior_n_q10 = M->prior_n_q10;
-    int t, i, j, k, d, m;
+    int t, i, k, d, m;
 
     memset(wt_prev, 0, sizeof(wt_prev));
+    int prev_voiced = 0;
     uint32_t ph_q16 = 0;
     uint32_t lfsr = 0xACE1u;
-    int16_t x1_1 = 0, x2_1 = 0, y1_1 = 0, y2_1 = 0;
-    int16_t x1_2 = 0, x2_2 = 0, y1_2 = 0, y2_2 = 0;
+    int16_t bq1_st[4] = {0, 0, 0, 0};
+    int16_t bq2_st[4] = {0, 0, 0, 0};
     int32_t samp_acc = 0; /* rational accumulator for 166.667 samples/frame (500/3) */
     uint32_t rs_pos = 0;
     uint32_t rs_inc = (out_sr == 15625) ? 65536UL : ((15625UL << 16) / (uint32_t)out_sr);
@@ -1286,7 +1934,8 @@ static void vocode_zero_fft_15k(int T, int out_sr, const AwaModelDesc *M) {
         uint32_t step_q16 = (hz_q8 << 8) / 15625UL;
 
         /* 3. Build 64-sample single-cycle wavetable directly from zh (ZERO FFT!) */
-        if (zh[0] > -11776) {
+        int cur_voiced = (zh[0] > -11776);
+        if (cur_voiced) {
             memset(wt32, 0, sizeof(wt32));
             int h_nyq = 7188 / f_cur; /* 0.46 * 15625 = 7187.5 */
             if (h_nyq < 1) h_nyq = 1;
@@ -1317,10 +1966,14 @@ static void vocode_zero_fft_15k(int T, int out_sr, const AwaModelDesc *M) {
                 wt_add_harm_68k(wt32, amp16, (int)(gp_512 & 511), m << 3);
             }
             for (i = 0; i < 64; i++) wt_cur[i] = sat16(wt32[i] >> 15);
+            wt_cur[64] = wt_cur[0];
         } else {
             memset(wt_cur, 0, sizeof(wt_cur));
         }
-        if (t == 0) memcpy(wt_prev, wt_cur, sizeof(wt_prev));
+        if (t == 0) {
+            memcpy(wt_prev, wt_cur, sizeof(wt_prev));
+            prev_voiced = cur_voiced;
+        }
 
         /* 4. 2-Band noise energy & centroids -> Dual RBJ Biquad Bandpass */
         int16_t b0_1 = 0, a1_1 = 0, a2_1 = 0, b0_2 = 0, a1_2 = 0, a2_2 = 0;
@@ -1347,56 +2000,31 @@ static void vocode_zero_fft_15k(int T, int out_sr, const AwaModelDesc *M) {
             if (g2_q12 >= 4) mk_biquad_bp_q14(fc2, 115, &b0_2, &a1_2, &a2_2);
         }
 
-        /* 5. Render ~167 samples (exact 500/3 per frame) at 15.625 kHz (ZERO div, ZERO 32x32 mul!) */
+        /* 5. Render ~167 samples (exact 500/3 per frame) at 15.625 kHz (68000 ASM!) */
         int32_t next_acc = samp_acc + 500;
         int n_samp = (int)((next_acc / 3) - (samp_acc / 3));
         samp_acc = next_acc;
         int do_n1 = (g1_q12 >= 4), do_n2 = (g2_q12 >= 4);
         /* alpha in Q8 increments by (256<<8)/n_samp = 393 (for 167) or 395 (for 166) */
-        uint16_t alpha_q8 = 0;
         uint16_t alpha_step = (n_samp == 167) ? 393U : 395U;
 
-        for (j = 0; j < n_samp; j++, alpha_q8 += alpha_step) {
-            ph_q16 = (ph_q16 + step_q16) & 0xFFFFu;
-            int i0 = (int)(ph_q16 >> 10);       /* 0..63 */
-            int i1 = (i0 + 1) & 63;
-            int16_t fr = (int16_t)((ph_q16 >> 2) & 255); /* 0..255 */
-            int16_t d_p = (int16_t)(wt_prev[i1] - wt_prev[i0]);
-            int16_t d_c = (int16_t)(wt_cur[i1]  - wt_cur[i0]);
-            int16_t vp = (int16_t)(wt_prev[i0] + (((int32_t)d_p * (int32_t)fr) >> 8));
-            int16_t vc = (int16_t)(wt_cur[i0]  + (((int32_t)d_c * (int32_t)fr) >> 8));
-            int16_t alpha = (int16_t)(alpha_q8 >> 8);
-            int16_t dv = (int16_t)(vc - vp);
-            int32_t voiced = (int32_t)vp + (((int32_t)dv * (int32_t)alpha) >> 8);
-
-            int32_t nsum = 0;
-            if (do_n1 || do_n2) {
-                uint32_t lsb = lfsr & 1u;
-                lfsr >>= 1;
-                if (lsb) lfsr ^= 0xD0000001u;
-                /* Q12 white noise in [-4096..+4095] * 1.732 */
-                int16_t wn = (int16_t)(((int32_t)(int16_t)(lfsr >> 16) * (int32_t)(int16_t)7094) >> 15);
-                if (do_n1) {
-                    int16_t dx1 = (int16_t)(wn - x2_1);
-                    int32_t y0 = ((int32_t)b0_1 * (int32_t)dx1 - (int32_t)a1_1 * (int32_t)y1_1 - (int32_t)a2_1 * (int32_t)y2_1) >> 14;
-                    int16_t y0s = sat16(y0);
-                    x2_1 = x1_1; x1_1 = wn; y2_1 = y1_1; y1_1 = y0s;
-                    nsum += ((int32_t)y0s * (int32_t)g1_q12) >> 12;
-                }
-                if (do_n2) {
-                    int16_t dx2 = (int16_t)(wn - x2_2);
-                    int32_t y0 = ((int32_t)b0_2 * (int32_t)dx2 - (int32_t)a1_2 * (int32_t)y1_2 - (int32_t)a2_2 * (int32_t)y2_2) >> 14;
-                    int16_t y0s = sat16(y0);
-                    x2_2 = x1_2; x1_2 = wn; y2_2 = y1_2; y1_2 = y0s;
-                    nsum += ((int32_t)y0s * (int32_t)g2_q12) >> 12;
-                }
-            }
-            fbuf[j] = sat16((voiced + nsum) << 2);
+        if (cur_voiced || prev_voiced) {
+            voc_voiced_68k(wt_prev, wt_cur, acc_buf, n_samp, &ph_q16, step_q16, alpha_step);
+        } else {
+            memset(acc_buf, 0, (size_t)n_samp * sizeof(int32_t));
+            ph_q16 = (ph_q16 + step_q16 * (uint32_t)n_samp) & 0xFFFFu;
         }
+        if (do_n1 || do_n2) {
+            voc_lfsr_68k(wnbuf, n_samp, &lfsr);
+            if (do_n1) voc_biquad_add_68k(wnbuf, acc_buf, n_samp, b0_1, a1_1, a2_1, g1_q12, bq1_st);
+            if (do_n2) voc_biquad_add_68k(wnbuf, acc_buf, n_samp, b0_2, a1_2, a2_2, g2_q12, bq2_st);
+        }
+        voc_finalize_68k(acc_buf, fbuf, n_samp);
         memcpy(wt_prev, wt_cur, sizeof(wt_prev));
+        prev_voiced = cur_voiced;
 
         if (out_sr == 15625) {
-            for (j = 0; j < n_samp; j++) adpcm_push_sample(&g_adpcm, fbuf[j]);
+            adpcm_push_block(&g_adpcm, fbuf, n_samp);
         } else {
             while (rs_pos < ((uint32_t)n_samp << 16)) {
                 int idx = (int)(rs_pos >> 16);
