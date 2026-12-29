@@ -21,7 +21,7 @@
 
 ## X68000 (Human68k) での使い方
 
-アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.5.0`**（`bin/awa68k_1.5.0.x` / `bin/kome68k_1.3.2.x` / 共有辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`・`bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
+アーカイブ済みバイナリは `bin/` にバージョンごとに保存しています。最新版は **`v1.5.1`**（`bin/awa68k_1.5.1.x` / `bin/kome68k_1.3.3.x` / 共有辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`・`bin/YOMI.DAT`、または [GitHub Releases](https://github.com/niratama/kome-tts-retro/releases)）です。
 
 > [!NOTE]
 > - **`DIC.DAT`（124.8 KB、推奨・FDD 対応オンディスク検索）**: SudachiDict（Apache-2.0）由来の **6,964 熟語・動詞活用＋3,758 単漢字** を収録した軽量外部辞書です。全読み込みせず **3 KB 静的キャッシュ＋オンディスク二分探索** で引くため実機 FDD でも高速に動作します（`awa68k.x` デフォルトおよび `kome68k.x -dic` で自動読み込み）。
@@ -53,6 +53,8 @@ C>awa68k.x
 | `-dicfile <path>` | 外部辞書ファイルを指定（`-df` も可、例: `-dicfile DIC_FULL.DAT` / `D:\DIC.DAT`） |
 | `-15k` | 15.625 kHz ADPCM 出力（デフォルト） |
 | `-10k` | 10.417 kHz ADPCM 出力（バッファ節約） |
+| `-o <path>` | 生成した生 OKI ADPCM データをファイルへ書き出し（`-out` も可） |
+| `-silent` | ADPCM 再生をスキップ（`-silence`, `-noplay` も可。`-o` と併用でファイル保存のみ実行） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
 
 ### `kome68k.x`（15.8 KB 音声モデル＋`mame-yomi`）
@@ -74,6 +76,8 @@ C>kome68k.x
 | `-15k` | 15.625 kHz ADPCM 出力（デフォルト） |
 | `-10k` | 10.417 kHz ADPCM 出力（高速・省バッファ） |
 | `-long` | 内蔵の長文デモフレーズを再生 |
+| `-o <path>` | 生成した生 OKI ADPCM データをファイルへ書き出し（`-out` も可） |
+| `-silent` | ADPCM 再生をスキップ（`-silence`, `-noplay` も可。`-o` と併用でファイル保存のみ実行） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
 
 - 引数に Shift-JIS バイトが含まれる場合は自動で `mame-yomi` G2P を実行し、ASCII のみの場合は音素＋ピッチ指定（無指定でベンチマーク用フレーズ）として動作します。

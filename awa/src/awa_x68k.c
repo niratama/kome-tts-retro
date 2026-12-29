@@ -2425,6 +2425,8 @@ static void print_help(void) {
     printf("  -dicfile <path>  Specify external dictionary file (default: DIC.DAT)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
     printf("  -10k      Output 10.417 kHz ADPCM (smaller buffer)\n");
+    printf("  -o <path> Save raw OKI ADPCM output to file\n");
+    printf("  -silent   Skip ADPCM playback (-silence, -noplay alias)\n");
     printf("  -help     Show this help message\n");
     printf("Examples:\n");
     printf("  awa68k.x\n");
@@ -2439,8 +2441,10 @@ int main(int argc, char **argv) {
     int adpcm_mode = 0x0403;
     int use_yomi = 0;
     int use_fast = 0;
-    int model_sel = 0; /* 0: 2KB, 1: 754B, 2: 500B */
+    int model_sel = 0; /* 0: 2KB, 1: 754B, 2: 500B, 3: 252B */
     const char *dic_path = "DIC.DAT";
+    const char *out_path = NULL;
+    int silent_mode = 0;
 
     int i;
     for (i = 1; i < argc; i++) {
@@ -2461,6 +2465,10 @@ int main(int argc, char **argv) {
         } else if ((strcmp(argv[i], "-dicfile") == 0 || strcmp(argv[i], "-df") == 0) && i + 1 < argc) {
             dic_path = argv[++i];
             use_yomi = 0;
+        } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "-out") == 0) && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "-silent") == 0 || strcmp(argv[i], "-silence") == 0 || strcmp(argv[i], "-noplay") == 0) {
+            silent_mode = 1;
         } else if (strcmp(argv[i], "-fast") == 0 || strcmp(argv[i], "-zerofft") == 0) {
             use_fast = 1;
         } else if (strcmp(argv[i], "-hq") == 0) {
@@ -2479,7 +2487,7 @@ int main(int argc, char **argv) {
     }
 
     if (!use_yomi) dic_load(dic_path);
-    printf("awa-tts for X68000 v1.5.0 (%s + %s + %s, %d Hz ADPCM)\n",
+    printf("awa-tts for X68000 v1.5.1 (%s + %s + %s, %d Hz ADPCM)\n",
            awa_model_name(model_sel),
            use_yomi ? "mame-yomi" : (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p"),
            use_fast ? "Zero-FFT" : "HQ-FFT", sr);
@@ -2494,15 +2502,29 @@ int main(int argc, char **argv) {
            g_g2p_cs / 100, g_g2p_cs % 100,
            g_dec_cs / 100, g_dec_cs % 100,
            g_voc_cs / 100, g_voc_cs % 100);
-    printf("Playing ADPCM (%d Hz)...\n", sr);
-    _iocs_adpcmmod(0);
-    _iocs_adpcmout(g_adpcm.buf, adpcm_mode, (int)g_adpcm.out_bytes);
-    while (_iocs_adpcmsns() != 0) {}
+    if (out_path) {
+        FILE *fp = fopen(out_path, "wb");
+        if (fp) {
+            fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
+            fclose(fp);
+            printf("Saved %lu ADPCM bytes to %s\n", (unsigned long)g_adpcm.out_bytes, out_path);
+        } else {
+            printf("Error: failed to open %s\n", out_path);
+        }
+    }
+    if (!silent_mode) {
+        printf("Playing ADPCM (%d Hz)...\n", sr);
+        _iocs_adpcmmod(0);
+        _iocs_adpcmout(g_adpcm.buf, adpcm_mode, (int)g_adpcm.out_bytes);
+        while (_iocs_adpcmsns() != 0) {}
+    }
     printf("Finished.\n");
 #else
     (void)adpcm_mode;
+    (void)silent_mode;
     synthesize_awa_x68k(text, sr, use_yomi, use_fast, model_sel);
-    FILE *fp = fopen("out_awa_x68k.pcm", "wb");
+    const char *save_p = out_path ? out_path : "out_awa_x68k.pcm";
+    FILE *fp = fopen(save_p, "wb");
     if (fp) {
         fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
         fclose(fp);

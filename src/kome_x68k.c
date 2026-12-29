@@ -1353,7 +1353,7 @@ static int has_sjis_bytes(const char *s) {
 }
 
 static void print_help(void) {
-    printf("kome-tts for X68000 v1.3.2 (15.8KB neural TTS + YOMI.DAT / fast DIC.DAT)\n");
+    printf("kome-tts for X68000 v1.3.3 (15.8KB neural TTS + YOMI.DAT / fast DIC.DAT)\n");
     printf("Usage: kome68k.x [options] [text|phonemes]\n");
     printf("Options:\n");
     printf("  -yomi     Use mame-yomi neural G2P (5,330 kanji, YOMI.DAT, default)\n");
@@ -1361,6 +1361,8 @@ static void print_help(void) {
     printf("  -dicfile <path>  Use fast G2P with specified dictionary file\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
     printf("  -10k      Output 10.417 kHz ADPCM (faster, smaller)\n");
+    printf("  -o <path> Save raw OKI ADPCM output to file\n");
+    printf("  -silent   Skip ADPCM playback (-silence, -noplay alias)\n");
     printf("  -long     Play built-in long demo phrase\n");
     printf("  -help     Show this help message\n");
     printf("Examples:\n");
@@ -1385,6 +1387,8 @@ int main(int argc, char **argv) {
     int adpcm_mode = 0x0403; /* 15.625 kHz L+R */
     int use_dic = 0;
     const char *dic_path = "DIC.DAT";
+    const char *out_path = NULL;
+    int silent_mode = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "-h") == 0 ||
@@ -1404,6 +1408,10 @@ int main(int argc, char **argv) {
             use_dic = 1;
         } else if (strcmp(argv[i], "-yomi") == 0) {
             use_dic = 0;
+        } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "-out") == 0) && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "-silent") == 0 || strcmp(argv[i], "-silence") == 0 || strcmp(argv[i], "-noplay") == 0) {
+            silent_mode = 1;
         } else if (strcmp(argv[i], "-long") == 0) {
             sample = sample_long;
         } else {
@@ -1413,7 +1421,7 @@ int main(int argc, char **argv) {
 
     init_tables(sr);
     if (use_dic) dic_load(dic_path);
-    printf("kome-tts for X68000 v1.3.2 (%s + FULL-ASM, %d Hz ADPCM)\n",
+    printf("kome-tts for X68000 v1.3.3 (%s + FULL-ASM, %d Hz ADPCM)\n",
            use_dic ? (g_dic.loaded ? "awa-g2p+DIC" : "awa-g2p") : "mame-yomi", sr);
 
     int ids[MAX_TOKENS], pitch[MAX_TOKENS];
@@ -1452,16 +1460,30 @@ int main(int argc, char **argv) {
            g_dec_cs / 100, g_dec_cs % 100,
            g_voc_cs / 100, g_voc_cs % 100);
 
-    printf("Playing ADPCM (%d Hz)...\n", sr);
-    _iocs_adpcmmod(0);
-    _iocs_adpcmout(g_adpcm.buf, adpcm_mode, (int)g_adpcm.out_bytes);
-    while (_iocs_adpcmsns() != 0) {}
+    if (out_path) {
+        FILE *fp = fopen(out_path, "wb");
+        if (fp) {
+            fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
+            fclose(fp);
+            printf("Saved %lu ADPCM bytes to %s\n", (unsigned long)g_adpcm.out_bytes, out_path);
+        } else {
+            printf("Error: failed to open %s\n", out_path);
+        }
+    }
+    if (!silent_mode) {
+        printf("Playing ADPCM (%d Hz)...\n", sr);
+        _iocs_adpcmmod(0);
+        _iocs_adpcmout(g_adpcm.buf, adpcm_mode, (int)g_adpcm.out_bytes);
+        while (_iocs_adpcmsns() != 0) {}
+    }
     printf("Finished.\n");
 #else
     (void)adpcm_mode;
     (void)yomi_cs;
+    (void)silent_mode;
     synthesize_x68k(ids, pitch, n, sr);
-    FILE *fp = fopen("out_x68k.pcm", "wb");
+    const char *save_p = out_path ? out_path : "out_x68k.pcm";
+    FILE *fp = fopen(save_p, "wb");
     if (fp) {
         fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
         fclose(fp);
